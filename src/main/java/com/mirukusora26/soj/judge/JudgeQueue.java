@@ -1,0 +1,158 @@
+package com.mirukusora26.soj.judge;
+
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Repository
+class JudgeQueue {
+    private static final int LEASE_SECONDS = 45;
+    private static final int MAX_ATTEMPTS = 3;
+    private static final String ELIGIBLE_ATTEMPT = """
+            a.id = :id AND a.status = 'RUNNING'
+                AND ((:expired AND a.lease_expires_at <= clock_timestamp())
+                    OR (NOT :expired AND a.judge_id = :judge))
+            """;
+
+    private final NamedParameterJdbcTemplate jdbc;
+    private final TransactionTemplate transaction;
+
+    JudgeQueue(NamedParameterJdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
+        this.jdbc = jdbc;
+        this.transaction = new TransactionTemplate(transactionManager);
+    }
+
+    Optional<Job> claim(String judge, Set<String> problems, Set<String> languages) {
+        if (problems.isEmpty() || languages.isEmpty()) {
+            return Optional.empty();
+        }
+        List<Job> jobs = jdbc.query("""
+                WITH candidate AS (
+                    SELECT a.id FROM judge_attempts a JOIN submissions s ON s.id = a.submission_id
+                    WHERE a.status = 'PENDING' AND a.available_at <= clock_timestamp()
+                        AND ('soj' || a.problem_id || 'r' || a.problem_revision_no) IN (:problems)
+                        AND s.language IN (:languages)
+                    ORDER BY a.available_at, a.id
+                    LIMIT 1 FOR UPDATE OF a SKIP LOCKED
+                ), claimed AS (
+                    UPDATE judge_attempts AS a
+                    SET status = 'RUNNING', judge_id = :judge, started_at = clock_timestamp(),
+                        lease_expires_at = clock_timestamp() + :seconds * INTERVAL '1 second'
+                    FROM candidate c WHERE a.id = c.id
+                    RETURNING a.id, a.submission_id, a.problem_id, a.problem_revision_no, a.attempt_no
+                )
+                SELECT a.*, s.language, src.source_code, r.time_limit_ms, r.memory_limit_kib,
+                    ARRAY(SELECT tc.case_no FROM problem_test_cases tc WHERE tc.problem_id = a.problem_id
+                        AND tc.revision_no = a.problem_revision_no ORDER BY tc.case_no) AS case_numbers
+                FROM claimed a
+                JOIN submissions s ON s.id = a.submission_id
+                JOIN submission_sources src ON src.submission_id = s.id
+                JOIN problem_revisions r ON r.problem_id = a.problem_id AND r.revision_no = a.problem_revision_no
+                """, Map.of("judge", judge, "problems", problems, "languages", languages, "seconds", LEASE_SECONDS),
+                (row, index) -> {
+                    java.sql.Array cases = row.getArray("case_numbers");
+                    try {
+                        return new Job(row.getLong("id"), row.getLong("problem_id"), row.getInt("problem_revision_no"),
+                                row.getInt("attempt_no"), row.getString("language"), row.getString("source_code"),
+                                row.getInt("time_limit_ms"), row.getInt("memory_limit_kib"),
+                                List.copyOf(Arrays.asList((Integer[]) cases.getArray())));
+                    } finally {
+                        cases.free();
+                    }
+                });
+        return jobs.stream().findFirst();
+    }
+
+    boolean renew(long id, String judge) {
+        return jdbc.update("""
+                UPDATE judge_attempts SET lease_expires_at = clock_timestamp() + :seconds * INTERVAL '1 second'
+                WHERE id = :id AND status = 'RUNNING' AND judge_id = :judge AND lease_expires_at > clock_timestamp()
+                """, Map.of("id", id, "judge", judge, "seconds", LEASE_SECONDS)) == 1;
+    }
+
+    void finish(Job job, String judge, String verdict, Integer timeMs, Integer memoryKib,
+                String compileLog, Collection<CaseResult> cases) {
+        transaction.executeWithoutResult(status -> {
+            int updated = jdbc.update("""
+                    UPDATE judge_attempts SET status = 'FINISHED', verdict = :verdict,
+                        finished_at = clock_timestamp(), lease_expires_at = NULL,
+                        time_ms = :timeMs, memory_kib = :memoryKib, compile_log = :compileLog
+                    WHERE id = :id AND status = 'RUNNING' AND judge_id = :judge
+                        AND lease_expires_at > clock_timestamp()
+                    """, new MapSqlParameterSource()
+                    .addValue("id", job.id()).addValue("judge", judge).addValue("verdict", verdict)
+                    .addValue("timeMs", timeMs).addValue("memoryKib", memoryKib).addValue("compileLog", compileLog));
+            if (updated == 1 && !cases.isEmpty()) {
+                jdbc.batchUpdate("""
+                        INSERT INTO judge_case_results
+                            (attempt_id, problem_id, problem_revision_no, case_no, verdict, time_ms, memory_kib)
+                        VALUES (:id, :problemId, :revision, :caseNo, :verdict, :timeMs, :memoryKib)
+                        """, cases.stream().map(result -> new MapSqlParameterSource()
+                        .addValue("id", job.id()).addValue("problemId", job.problemId())
+                        .addValue("revision", job.revision()).addValue("caseNo", result.number())
+                        .addValue("verdict", result.verdict()).addValue("timeMs", result.timeMs())
+                        .addValue("memoryKib", result.memoryKib())).toArray(MapSqlParameterSource[]::new));
+            }
+        });
+    }
+
+    void retry(long id, String judge) {
+        failAndRequeue(id, judge, false);
+    }
+
+    void recoverExpired() {
+        jdbc.queryForList("""
+                SELECT id FROM judge_attempts
+                WHERE status = 'RUNNING' AND lease_expires_at <= clock_timestamp()
+                ORDER BY lease_expires_at, id LIMIT 100
+                """, Map.of(), Long.class).forEach(id -> failAndRequeue(id, "", true));
+    }
+
+    private void failAndRequeue(long id, String judge, boolean expired) {
+        Map<String, Object> parameters = Map.of("id", id, "judge", judge, "expired", expired,
+                "maxAttempts", MAX_ATTEMPTS);
+        transaction.executeWithoutResult(status -> {
+            // Manual rejudge locks the same submission before checking its attempts.
+            boolean eligible = !jdbc.queryForList("""
+                    SELECT s.id FROM submissions s JOIN judge_attempts a ON a.submission_id = s.id
+                    WHERE %s FOR UPDATE OF s
+                    """.formatted(ELIGIBLE_ATTEMPT), parameters, Long.class).isEmpty();
+            if (eligible) {
+                jdbc.update("""
+                        WITH failed AS (
+                            UPDATE judge_attempts a SET status = 'FINISHED', verdict = 'IE',
+                                finished_at = clock_timestamp(), lease_expires_at = NULL
+                            WHERE %s
+                            RETURNING submission_id, problem_id, problem_revision_no, attempt_no
+                        )
+                        INSERT INTO judge_attempts (submission_id, problem_id, problem_revision_no, attempt_no, available_at)
+                        SELECT submission_id, problem_id, problem_revision_no, attempt_no + 1,
+                            clock_timestamp() + attempt_no * INTERVAL '3 seconds'
+                        FROM failed WHERE attempt_no < :maxAttempts
+                        """.formatted(ELIGIBLE_ATTEMPT), parameters);
+            }
+        });
+    }
+
+    record Job(long id, long problemId, int revision, int attemptNo, String language, String source,
+               int timeLimitMs, int memoryLimitKib, List<Integer> caseNumbers) {
+        String code() {
+            return "soj" + problemId + "r" + revision;
+        }
+
+        @Override
+        public String toString() {
+            return "Job[id=" + id + ", code=" + code() + ", language=" + language + "]";
+        }
+    }
+
+    record CaseResult(int number, String verdict, int timeMs, int memoryKib) {}
+}

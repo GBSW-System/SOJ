@@ -1,0 +1,35 @@
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8083}
+
+spring:
+  config:
+    import: "optional:file:./.env[.properties]"
+  application:
+    name: SOJ
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:}
+    username: ${SPRING_DATASOURCE_USERNAME:}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+  docker:
+    compose:
+      enabled: ${SPRING_DOCKER_COMPOSE_ENABLED:true}
+  mvc:
+    problemdetails:
+      enabled: true
+
+sbe:
+  core:
+    base-url: ${SBE_API_URL:https://127.0.0.1:8080/api/sbe}
+
+soj:
+  dmoj:
+    problem-directory: ${SOJ_DMOJ_PROBLEM_DIRECTORY:build/dmoj-problems}
+  judge:
+    enabled: ${SOJ_JUDGE_ENABLED:true}
+    bind-address: ${SOJ_JUDGE_BIND_ADDRESS:127.0.0.1}
+    port: ${SOJ_JUDGE_PORT:9999}
+    id: ${SOJ_JUDGE_ID:soj-local}
+    key: ${SOJ_JUDGE_KEY:}
+    tls-key-store: ${SOJ_JUDGE_TLS_KEY_STORE:}
+    tls-key-store-password: ${SOJ_JUDGE_TLS_KEY_STORE_PASSWORD:}

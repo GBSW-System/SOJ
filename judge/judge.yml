@@ -1,0 +1,13 @@
+problem_storage_globs:
+  - /problems/*
+
+runtime:
+  python3: /usr/bin/python3
+  g++17: /usr/bin/g++
+  g++20: /usr/bin/g++
+  g++23: /usr/bin/g++
+  gcc11: /usr/bin/gcc
+  cargo: /usr/bin/cargo
+  java: /usr/bin/java
+  java_mode: server
+  javac: /usr/bin/javac

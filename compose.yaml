@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:18-bookworm
+    environment:
+      POSTGRES_DB: soj
+      POSTGRES_USER: soj
+      POSTGRES_PASSWORD: ${SOJ_DB_PASSWORD:?Set SOJ_DB_PASSWORD}
+    ports:
+      - "127.0.0.1::5432"
+    volumes:
+      - soj-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  soj-postgres:
