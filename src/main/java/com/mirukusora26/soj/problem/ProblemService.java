@@ -65,13 +65,21 @@ class ProblemService {
     }
 
     ProblemDetail getPublished(long id) {
+        var problem = findPublished(id);
+        return detail(problem, problem.publishedRevision());
+    }
+
+    void requirePublished(long id) {
+        findPublished(id);
+    }
+
+    private AdminProblem findPublished(long id) {
         requirePositiveId(id);
-        var problem = db.sql("""
+        return db.sql("""
                 SELECT id, code, published_revision_no FROM problems
                 WHERE id = :id AND published_revision_no IS NOT NULL
                 """).param("id", id).query((rs, row) -> mapProblem(rs)).optional()
                 .orElseThrow(() -> notFound("게시된 문제를 찾을 수 없습니다."));
-        return detail(problem, problem.publishedRevision());
     }
 
     AdminProblemPage listAll(Long beforeId, int limit) {
@@ -185,18 +193,7 @@ class ProblemService {
     }
 
     private ProblemDetail detail(AdminProblem problem, int revision) {
-        requirePositiveId(revision);
-        var row = db.sql("""
-                SELECT title, statement, input_description, output_description, time_limit_ms, memory_limit_kib,
-                       ARRAY(SELECT a.language FROM problem_revision_languages a
-                             WHERE (a.problem_id, a.revision_no) = (r.problem_id, r.revision_no)
-                             ORDER BY a.language) AS language_ids
-                FROM problem_revisions r WHERE problem_id = :id AND revision_no = :revision
-                """).param("id", problem.id()).param("revision", revision)
-                .query((rs, n) -> new DetailRow(rs.getString("title"), rs.getString("statement"),
-                        rs.getString("input_description"), rs.getString("output_description"),
-                        rs.getInt("time_limit_ms"), rs.getInt("memory_limit_kib"), languageIds(rs))).optional()
-                .orElseThrow(() -> notFound("문제 버전을 찾을 수 없습니다."));
+        var row = findRevision(problem.id(), revision);
         var examples = db.sql("""
                         SELECT input_text, expected_output, explanation FROM problem_examples
                         WHERE problem_id = :id AND revision_no = :revision ORDER BY example_no
@@ -210,6 +207,28 @@ class ProblemService {
         return new ProblemDetail(problem.id(), problem.code(), revision, row.title(), row.statement(),
                 row.inputDescription(), row.outputDescription(), row.timeLimitMs(), row.memoryLimitKib(),
                 row.languages(), examples, hints);
+    }
+
+    String strategyFeedbackContext(long problemId, int revision) {
+        var row = findRevision(problemId, revision);
+        return "제목: " + row.title() + "\n본문: " + row.statement()
+                + "\n입력: " + row.inputDescription() + "\n출력: " + row.outputDescription()
+                + "\n시간 제한: " + row.timeLimitMs() + " ms\n메모리 제한: " + row.memoryLimitKib() + " KiB";
+    }
+
+    private DetailRow findRevision(long problemId, int revision) {
+        requirePositiveId(revision);
+        return db.sql("""
+                SELECT title, statement, input_description, output_description, time_limit_ms, memory_limit_kib,
+                       ARRAY(SELECT a.language FROM problem_revision_languages a
+                             WHERE (a.problem_id, a.revision_no) = (r.problem_id, r.revision_no)
+                             ORDER BY a.language) AS language_ids
+                FROM problem_revisions r WHERE problem_id = :id AND revision_no = :revision
+                """).param("id", problemId).param("revision", revision)
+                .query((rs, n) -> new DetailRow(rs.getString("title"), rs.getString("statement"),
+                        rs.getString("input_description"), rs.getString("output_description"),
+                        rs.getInt("time_limit_ms"), rs.getInt("memory_limit_kib"), languageIds(rs))).optional()
+                .orElseThrow(() -> notFound("문제 버전을 찾을 수 없습니다."));
     }
 
     private void writeRevision(long userId, long id, int revision, RevisionInput input) {

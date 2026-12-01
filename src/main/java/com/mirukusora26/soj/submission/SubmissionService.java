@@ -32,7 +32,7 @@ class SubmissionService {
         this.db = db;
     }
 
-    record Created(long id, boolean created) {}
+    record Created(long id, int solutionVersion, boolean created) {}
     record Attempt(int attemptNo, String status, String verdict, Integer timeMs, Integer memoryKib,
                    OffsetDateTime startedAt, OffsetDateTime finishedAt) {}
     record Summary(long id, long problemId, int problemRevision, String language,
@@ -42,17 +42,19 @@ class SubmissionService {
     record CaseResult(int caseNo, String verdict, Integer timeMs, Integer memoryKib) {}
     record AttemptDetail(Attempt attempt, String compileLog, List<CaseResult> testCases) {}
 
-    private record SavedSubmission(long id, long problemId, String language, String code) {}
+    private record SavedSubmission(long id, long problemId, String language, String code, String decompositionStrategy,
+                                   int solutionVersion) {}
     private record PublishedRevision(int number, boolean hasCases) {}
     private record RejudgeTarget(long problemId, int revision, boolean hasSource, boolean hasCases) {}
     private record AttemptRow(long id, Attempt attempt, String compileLog) {}
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public Created create(long userId, long problemId, String language, String code, UUID requestKey) {
+    public Created create(long userId, long problemId, String language, String code, String decompositionStrategy,
+                          UUID requestKey) {
         if (requestKey != null) {
             var existing = byRequestKey(userId, requestKey);
             if (existing.isPresent()) {
-                return replay(existing.get(), problemId, language, code);
+                return replay(existing.get(), problemId, language, code, decompositionStrategy);
             }
         }
 
@@ -88,31 +90,40 @@ class SubmissionService {
                 .query(Long.class).optional();
         if (inserted.isEmpty()) {
             var existing = byRequestKey(userId, requestKey).orElseThrow();
-            return replay(existing, problemId, language, code);
+            return replay(existing, problemId, language, code, decompositionStrategy);
         }
 
         long id = inserted.get();
-        db.sql("INSERT INTO submission_sources (submission_id, source_code) VALUES (:id, :code)")
-                .param("id", id).param("code", code).update();
+        db.sql("""
+                INSERT INTO submission_sources (submission_id, source_code, decomposition_strategy)
+                VALUES (:id, :code, :strategy)
+                """).param("id", id).param("code", code).param("strategy", decompositionStrategy).update();
         addAttempt(id, problemId, revision, 1);
-        return new Created(id, true);
+        int version = db.sql("SELECT version FROM submission_solution_versions WHERE submission_id = :id")
+                .param("id", id).query(Integer.class).single();
+        return new Created(id, version, true);
     }
 
     private Optional<SavedSubmission> byRequestKey(long userId, UUID requestKey) {
         return db.sql("""
-                SELECT s.id, s.problem_id, s.language, src.source_code FROM submissions s
+                SELECT s.id, s.problem_id, s.language, src.source_code, src.decomposition_strategy, v.version
+                  FROM submissions s
                   JOIN submission_sources src ON src.submission_id = s.id
+                  JOIN submission_solution_versions v ON v.submission_id = s.id
                  WHERE s.submitter_user_id = :owner AND s.request_key = :requestKey
                 """).param("owner", userId).param("requestKey", requestKey)
                 .query((rs, row) -> new SavedSubmission(rs.getLong("id"), rs.getLong("problem_id"),
-                        rs.getString("language"), rs.getString("source_code"))).optional();
+                        rs.getString("language"), rs.getString("source_code"), rs.getString("decomposition_strategy"),
+                        rs.getInt("version"))).optional();
     }
 
-    private Created replay(SavedSubmission existing, long problemId, String language, String code) {
-        if (existing.problemId() != problemId || !existing.language().equals(language) || !existing.code().equals(code)) {
+    private Created replay(SavedSubmission existing, long problemId, String language, String code,
+                           String decompositionStrategy) {
+        if (existing.problemId() != problemId || !existing.language().equals(language) || !existing.code().equals(code)
+                || !existing.decompositionStrategy().equals(decompositionStrategy)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "같은 요청 키에 다른 제출 내용이 있습니다.");
         }
-        return new Created(existing.id(), false);
+        return new Created(existing.id(), existing.solutionVersion(), false);
     }
 
     Page list(long userId, Long beforeId, Long problemId, String status, String verdict, int limit) {

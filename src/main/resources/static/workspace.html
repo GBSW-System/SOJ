@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'">
+    <title>문제 작업실 · SOJ</title>
+    <link rel="stylesheet" href="workspace.css">
+    <script src="workspace.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+    <div class="topbar-content">
+        <div class="brand"><strong>SOJ</strong><h1>문제 작업실</h1></div>
+        <form id="open-problem" class="inline-form">
+            <label for="problem-id">문제 번호</label>
+            <input id="problem-id" type="number" min="1" step="1" required inputmode="numeric">
+            <button>열기</button>
+        </form>
+    </div>
+</header>
+<main>
+    <div class="connection">
+        <form id="connect" class="inline-form">
+            <label for="token">SOJ 위임 토큰</label>
+            <input id="token" type="password" placeholder="oj.self 토큰" autocomplete="off" required>
+            <button>연결</button>
+        </form>
+        <p id="connection-status" role="status">문제는 토큰 없이 볼 수 있습니다. 제출, 버전, 채팅에는 위임 토큰이 필요합니다.</p>
+    </div>
+
+    <p id="workspace-status" role="status">열려는 문제 번호를 입력하세요.</p>
+    <div id="problem-workspace" class="workspace" hidden>
+        <section class="panel problem" aria-labelledby="problem-title">
+            <div id="problem-number" class="metadata"></div>
+            <h2 id="problem-title"></h2>
+            <p id="problem-statement" class="preserve"></p>
+            <h3>입력</h3><p id="input-description" class="preserve"></p>
+            <h3>출력</h3><p id="output-description" class="preserve"></p>
+            <section id="examples" hidden>
+                <h3>예제</h3><div id="example-list"></div>
+            </section>
+            <details id="hints" hidden>
+                <summary>힌트</summary><ol id="hint-list"></ol>
+            </details>
+        </section>
+
+        <div class="editor-stack">
+            <section class="panel" aria-labelledby="draft-title">
+                <h2 id="draft-title">내 풀이</h2>
+                <form id="submission" class="stack">
+                    <label for="strategy">문제 분해 전략</label>
+                    <textarea id="strategy" rows="5" placeholder="어떤 값이 주어지고, 어떤 순서로 해결할지 적어 보세요."></textarea>
+                    <div class="inline-form code-label">
+                        <label for="source">소스 코드</label>
+                        <select id="language" aria-label="제출 언어" required></select>
+                    </div>
+                    <textarea id="source" class="code" rows="12" spellcheck="false" autocapitalize="off" required></textarea>
+                    <button class="primary" id="submit-solution" disabled>제출하고 버전 저장</button>
+                    <p id="submission-status" class="status" role="status"></p>
+                </form>
+            </section>
+
+            <section class="panel" aria-labelledby="versions-title">
+                <div class="section-title"><h2 id="versions-title">제출 버전</h2><button id="reload-versions" type="button" disabled>새로고침</button></div>
+                <p id="versions-status" class="status" role="status"></p>
+                <ul id="versions" class="versions"></ul>
+                <button id="more-versions" type="button" hidden>이전 버전 더 보기</button>
+                <div id="version-detail" class="version-detail" hidden>
+                    <div class="section-title">
+                        <h3 id="version-title"></h3>
+                        <button id="copy-version" type="button">내 풀이로 복사</button>
+                    </div>
+                    <h4>문제 분해 전략</h4><p id="saved-strategy" class="preserve"></p>
+                    <h4>소스 코드</h4><pre id="saved-source"></pre>
+                    <div class="feedback">
+                        <div class="section-title"><h4>문제 해결 전략 피드백</h4><button id="request-feedback" type="button">피드백 받기</button></div>
+                        <label class="consent" id="feedback-consent-label"><input id="feedback-consent" type="checkbox"> AI 제공자에 문제의 공개 설명과 이 버전의 전략을 보내는 데 동의합니다.</label>
+                        <p id="feedback-status" class="status" role="status"></p>
+                        <div id="feedback-result" hidden>
+                            <div class="score"><strong id="feedback-score"></strong><span>정답 접근법 근접도</span></div>
+                            <meter id="feedback-meter" min="0" max="100" aria-label="정답 접근법 근접도"></meter>
+                            <p id="feedback-text" class="preserve"></p>
+                        </div>
+                        <p class="metadata">근접도는 AI가 풀이 접근법을 평가한 값입니다. 공식 채점 결과는 제출에서 확인하세요.</p>
+                    </div>
+                </div>
+            </section>
+        </div>
+
+        <section class="panel chat" aria-labelledby="chat-title">
+            <div class="section-title"><h2 id="chat-title">문제별 AI 채팅</h2><button id="open-chat" type="button" disabled>기록 열기</button></div>
+            <p class="metadata" id="chat-path"></p>
+            <button id="older-messages" type="button" hidden>이전 대화</button>
+            <ol id="messages" class="messages" aria-label="대화 기록"></ol>
+            <form id="ask" class="stack">
+                <label for="chat-material">AI에 함께 보낼 자료</label>
+                <select id="chat-material">
+                    <option value="draft">현재 문제 분해 전략과 소스 코드</option>
+                    <option value="saved" id="saved-material" disabled>선택한 제출 버전</option>
+                    <option value="none">질문만 보내기</option>
+                </select>
+                <label for="question">질문</label>
+                <textarea id="question" rows="4" maxlength="4000" required></textarea>
+                <label class="consent"><input id="consent" type="checkbox"> AI 제공자에 질문과 선택 자료를 보내는 데 동의합니다.</label>
+                <button class="primary" id="send-question" disabled>질문 보내기</button>
+                <p id="chat-status" class="status" role="status"></p>
+            </form>
+        </section>
+    </div>
+</main>
+</body>
+</html>

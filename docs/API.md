@@ -2,12 +2,14 @@
 
 이 문서는 문제를 만들고 게시한 뒤, 사용자가 Python 코드를 제출하고 채점 결과를 확인하는 과정을 설명합니다. 터미널 예제는 Bash 또는 Zsh와 `curl`, `jq`를 사용합니다.
 
+브라우저에서는 `/api/soj/workspace?problemId=7`에서 문제 7번을 열 수 있습니다. 문제 번호를 바꿔서 사용할 수 있고, `oj.self` 위임 토큰을 연결하면 문제 분해 전략 작성, 제출 버전 조회, 전략 피드백, 문제별 AI 채팅을 이용할 수 있습니다.
+
 ## 접속 주소
 
-SOJ의 기본 주소는 `http://127.0.0.1:8083/api/soj`입니다. `SOJ/.env`에서 `SERVER_PORT`를 바꿨다면 해당 포트를 사용하세요. 아래 표의 경로는 `/api/soj` 뒤에 붙입니다.
+SOJ의 기본 주소는 `http://127.0.0.1:8082/api/soj`입니다. `SOJ/.env`에서 `SERVER_PORT`를 바꿨다면 해당 포트를 사용하세요. 아래 표의 경로는 `/api/soj` 뒤에 붙입니다.
 
 ```bash
-SOJ_URL=http://127.0.0.1:8083/api/soj
+SOJ_URL=http://127.0.0.1:8082/api/soj
 CORE_URL=http://127.0.0.1:8080/api/sbe
 
 curl -fsS "$SOJ_URL/health"
@@ -47,6 +49,16 @@ SELF_TOKEN=$(issue_soj_token oj.self)
 MANAGE_TOKEN=$(issue_soj_token oj.manage)
 ```
 
+### 코어 채팅 화면에 SOJ 폴더 표시
+
+SOJ의 `/chat/ai-folders`에서는 문제 폴더 ID가 항상 `0`입니다. SBackEnd의 사용자 채팅 화면에도 기존처럼 이 폴더와 `sojProblemId`를 표시하려면 코어 DB의 공용 폴더 목록에 다음 설정을 넣습니다. 기존에 SOJ가 등록된 DB는 코어 마이그레이션이 이 설정을 이전합니다.
+
+```sql
+INSERT INTO chat_ai_collection_views (service_code, folder_id, title, external_id_alias)
+VALUES ('soj', 0, 'SOJ 문제', 'sojProblemId')
+ON CONFLICT (service_code) DO NOTHING;
+```
+
 ## API 목록
 
 | 메서드와 경로 | 위임 범위 | 성공 응답과 동작 |
@@ -55,7 +67,7 @@ MANAGE_TOKEN=$(issue_soj_token oj.manage)
 | `GET /languages` | 공개 | `200` · 언어 코드와 표시 이름 배열 |
 | `GET /problems` | 공개 | `200` · 게시된 문제 목록 |
 | `GET /problems/{id}` | 공개 | `200` · 게시 버전의 본문, 입출력 설명, 예제, 힌트, 허용 언어 |
-| `POST /submissions` | `oj.self` | `201` · 제출 접수, `{id}` |
+| `POST /submissions` | `oj.self` | `201` · 제출 접수, `{id, solutionVersion}` |
 | `GET /submissions` | `oj.self` | `200` · 내 제출 목록 |
 | `GET /submissions/{id}` | `oj.self` | `200` · 제출 정보와 최신 채점 시도 |
 | `GET /submissions/{id}/source` | `oj.self` | `200` · `{submissionId, language, sourceCode}` |
@@ -65,6 +77,14 @@ MANAGE_TOKEN=$(issue_soj_token oj.manage)
 | `POST /problems/{id}/my-test-cases` | `oj.self` | `201` · `{input, output}`을 현재 게시 버전에 저장하고 상세 반환 |
 | `GET /problems/{id}/my-test-cases/{caseId}` | `oj.self` | `200` · 개인 테스트케이스 상세 |
 | `DELETE /problems/{id}/my-test-cases/{caseId}` | `oj.self` | `204` · 내 개인 테스트케이스 삭제 |
+| `GET /problems/{id}/solution-versions` | `oj.self` | `200` · 내 제출 버전 목록 |
+| `GET /problems/{id}/solution-versions/{version}` | `oj.self` | `200` · 제출 당시의 전략·소스 코드·전략 피드백 |
+| `POST /problems/{id}/solution-versions/{version}/strategy-feedback` | `oj.self` | `200` · 저장된 전략의 근접도·피드백을 생성하거나 기존 결과 반환 |
+| `GET /chat/ai-folders` | `oj.self` | `200` · 내 SOJ 폴더 `0` |
+| `GET /chat/ai-folders/0/sessions` | `oj.self` | `200` · 내가 연 문제별 채팅 목록 |
+| `POST /chat/ai-folders/0/sessions/{id}` | `oj.self` | `200` · 게시된 문제 채팅을 열거나 같은 채팅 반환 |
+| `GET /chat/ai-folders/0/sessions/{id}/messages` | `oj.self` | `200` · 해당 문제의 내 대화 기록 |
+| `POST /chat/ai-folders/0/sessions/{id}/ai-turns` | `oj.self` | `201` · 질문과 AI 답변을 같은 문제 채팅에 저장 |
 | `GET /admin/problems` | `oj.manage` | `200` · 초안을 포함한 문제 목록 |
 | `POST /admin/problems` | `oj.manage` | `201` · `{code, revision}`으로 첫 버전 생성 |
 | `GET /admin/problems/{id}/revisions` | `oj.manage` | `200` · 문제 버전 목록 |
@@ -155,7 +175,8 @@ curl -fsS "$SOJ_URL/problems/$PROBLEM_ID"
 REQUEST_KEY=$(uuidgen)
 BODY=$(jq -n --argjson id "$PROBLEM_ID" \
   --arg source $'n = int(input())\nprint("YES" if n >= 10 else "NO")\n' \
-  '{problemId: $id, language: "PY3", sourceCode: $source}')
+  --arg strategy '숫자를 읽고 10 이상인지 비교한다.' \
+  '{problemId: $id, language: "PY3", sourceCode: $source, decompositionStrategy: $strategy}')
 
 RESULT=$(curl -fsS "$SOJ_URL/submissions" \
   -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN") \
@@ -166,7 +187,7 @@ curl -fsS "$SOJ_URL/submissions/$SUBMISSION_ID" \
   -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN")
 ```
 
-`201`은 제출이 접수됐다는 뜻입니다. 응답에는 제출 `id`가 들어가며 `Location` 헤더로 상세 경로를 받을 수 있습니다. 전송을 재시도할 때 같은 UUID `Idempotency-Key`와 같은 본문을 보내면 `200`으로 기존 제출 ID를 돌려줍니다. 같은 사용자가 같은 키에 다른 내용을 보내면 `409`를 받습니다.
+`201`은 제출이 접수됐다는 뜻입니다. 응답의 `id`는 제출 ID, `solutionVersion`은 이 사용자가 이 문제에 제출한 버전 번호입니다. `Location` 헤더로 제출 상세 경로를 받을 수 있습니다. 전송을 재시도할 때 같은 UUID `Idempotency-Key`와 같은 본문을 보내면 `200`으로 기존 제출 ID와 버전 번호를 돌려줍니다. 같은 사용자가 같은 키에 다른 내용을 보내면 `409`를 받습니다.
 
 상세 응답의 `latestAttempt.status`를 확인하세요. `PENDING`은 대기, `RUNNING`은 채점 중, `FINISHED`는 종료입니다. `FINISHED`일 때 `latestAttempt.verdict`가 최종 판정입니다. `AC`는 정답, `WA`는 오답, `CE`는 컴파일 오류입니다. 호환되는 워커가 연결되면 해당 문제 버전과 언어의 대기 제출을 처리합니다.
 
@@ -186,6 +207,54 @@ curl -fsS "$SOJ_URL/submissions/$SUBMISSION_ID/attempts/1" \
 curl -fsS -X POST "$SOJ_URL/admin/submissions/$SUBMISSION_ID/rejudge" \
   -H @<(printf 'Authorization: Bearer %s\n' "$MANAGE_TOKEN")
 ```
+
+## 제출 버전과 문제 해결 전략 피드백
+
+`POST /submissions`에 선택 필드 `decompositionStrategy`를 보내면 소스 코드와 함께 제출 당시 전략이 저장됩니다. 전략은 UTF-8 최대 16 KiB, 소스 코드는 최대 64 KiB입니다. 각 사용자와 문제의 버전 번호는 `1`부터 시작하며 제출이 접수될 때 하나씩 늘어납니다. 멱등 재시도와 재채점은 기존 버전을 사용합니다. 기존 제출도 마이그레이션에서 제출 ID 순으로 버전이 매겨집니다.
+
+버전 목록은 `beforeVersion`, `limit`을 받고 `{items, nextBeforeVersion}`을 반환합니다. `limit`은 기본 25이며 범위는 1~100입니다. 상세에는 버전 번호 `version`, 제출 ID `submissionId`, 문제 ID `problemId`, 제출 당시의 문제 개정 번호 `problemRevision`, `language`, `decompositionStrategy`, `sourceCode`, `submittedAt`, `strategyFeedback`이 들어갑니다.
+
+```bash
+VERSIONS_URL="$SOJ_URL/problems/$PROBLEM_ID/solution-versions"
+curl -fsS "$VERSIONS_URL?limit=10" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN")
+
+SOLUTION_VERSION=1
+curl -fsS "$VERSIONS_URL/$SOLUTION_VERSION" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN")
+
+curl -fsS "$VERSIONS_URL/$SOLUTION_VERSION/strategy-feedback" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN") \
+  --json '{"allowExternalProcessing":true}'
+```
+
+피드백은 제출 당시 문제 개정의 공개 설명과 저장된 전략을 바탕으로 문제 분해, 요구사항 충족, 경계값, 효율성을 평가합니다. 결과 `{score, feedback, createdAt}`은 해당 풀이 버전에 저장되며, 생성 전의 `strategyFeedback`은 `null`입니다. 전략이 비어 있으면 `422`입니다. 같은 버전을 다시 요청하면 이미 저장된 결과를 반환하고, 아직 생성 중이면 `409`입니다. `score`는 0~100점의 접근법 근접도이며 실제 테스트의 채점 결과는 기존 제출 API에서 확인합니다.
+
+## 폴더 0에서 문제별 AI 채팅 사용하기
+
+각 사용자의 SOJ 폴더 ID는 `0`이고 채팅 번호는 문제 ID입니다. 예를 들어 문제 7번의 채팅은 `/chat/ai-folders/0/sessions/7`입니다. 열기 요청을 반복해도 같은 대화가 열립니다. 제출 버전을 바꾸어도 문제별 대화 기록은 이어집니다. SOJ 서비스 계정에 `chat.send`와 `oj.self` 범위가 있어야 하고, AI 요청을 보내는 사용자에게 코어의 `core.chat.ai.use` 권한이 필요합니다. [SBackEnd AI 설정](../../SBackEnd/docs/CoreAPI.md#chat)
+
+SOJ가 문제 번호를 채팅에 연결하고 전략 피드백 기준을 적용합니다. 대화 저장, AI 호출과 사용량 제한은 SBackEnd의 공용 API를 이용합니다. 기존 문제 채팅과 제출별 피드백은 같은 SOJ 경로에서 계속 조회합니다.
+
+```bash
+curl -fsS "$SOJ_URL/chat/ai-folders" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN")
+
+SESSION_URL="$SOJ_URL/chat/ai-folders/0/sessions/$PROBLEM_ID"
+curl -fsS -X POST "$SESSION_URL" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN")
+
+curl -fsS "$SESSION_URL/messages" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN")
+
+curl -fsS "$SESSION_URL/ai-turns" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN") \
+  --json '{"content":"이 버전에서 경계값 처리를 설명해 줘.","allowExternalProcessing":true,"solutionVersion":1}'
+```
+
+질문에는 현재 초안의 `decompositionStrategy`와 `sourceCode`를 직접 넣거나, 위 예제처럼 `solutionVersion`으로 내 제출 버전을 선택할 수 있습니다. 질문만 보낼 때는 세 필드를 생략합니다. 선택한 자료는 이번 답변을 만들 때 AI 제공자에 전송합니다. 채팅 기록에는 원래 질문과 답변이 저장되고, 전략 피드백은 위의 제출 버전 상세에서 봅니다.
+
+`GET /chat/ai-folders/0/sessions`의 `beforeId`는 문제 ID이고, `/messages`의 `beforeId`와 `afterId`는 메시지 ID입니다. 메시지 커서는 하나씩 사용하며, 목록의 기본 크기는 20개이고 범위는 1~50개입니다. 메시지 페이지는 오래된 메시지부터 정렬됩니다.
 
 ## 개인 테스트케이스 저장하기
 
@@ -225,4 +294,4 @@ curl -fsS -X DELETE "$MY_CASES_URL/$CASE_ID" \
 | `415 Unsupported Media Type` | JSON 본문을 보낼 때 `Content-Type: application/json` 지정 여부 |
 | `422 Unprocessable Content` | 현재 게시 버전의 `languages`에 제출 언어가 있는지 |
 | `502 Bad Gateway` | 코어가 응답한 인증 데이터 형식 또는 서비스 ID |
-| `503 Service Unavailable` | 코어 인증 연결, DB 상태 또는 게시 시 채점 데이터 저장 여부 |
+| `503 Service Unavailable` | 코어 인증 연결, AI 제공자 설정, DB 상태 또는 게시 시 채점 데이터 저장 여부 |

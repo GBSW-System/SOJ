@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 @RestController
@@ -27,7 +28,8 @@ class SubmissionController {
     private static final String SELF = "oj.self";
     private static final String MANAGE = "oj.manage";
     private static final int MAX_SOURCE_BYTES = 64 * 1024;
-    private static final int MAX_REQUEST_BYTES = 6 * MAX_SOURCE_BYTES + 4096;
+    private static final int MAX_STRATEGY_BYTES = 16 * 1024;
+    private static final int MAX_REQUEST_BYTES = 6 * (MAX_SOURCE_BYTES + MAX_STRATEGY_BYTES) + 4096;
     private static final Pattern LANGUAGE = Pattern.compile("[A-Z0-9]{1,16}");
     private static final Set<String> STATUSES = Set.of("PENDING", "RUNNING", "FINISHED");
     private static final Set<String> VERDICTS = Set.of("AC", "WA", "CE", "RTE", "TLE", "MLE", "OLE", "IR", "IE");
@@ -42,8 +44,8 @@ class SubmissionController {
         this.submissions = submissions;
     }
 
-    record SubmissionRequest(Long problemId, String language, String sourceCode) {}
-    record SubmissionResponse(long id) {}
+    record SubmissionRequest(Long problemId, String language, String sourceCode, JsonNode decompositionStrategy) {}
+    record SubmissionResponse(long id, int solutionVersion) {}
     record RejudgeResponse(long submissionId, int attemptNo) {}
 
     @PostMapping(path = "/submissions", consumes = {"application/json", "application/*+json"})
@@ -68,8 +70,9 @@ class SubmissionController {
         if (source.getBytes(StandardCharsets.UTF_8).length > MAX_SOURCE_BYTES) {
             throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, "소스코드는 64 KiB까지 제출할 수 있습니다.");
         }
-        var result = submissions.create(userId, request.problemId(), request.language(), source, key);
-        var body = new SubmissionResponse(result.id());
+        String strategy = strategy(request.decompositionStrategy());
+        var result = submissions.create(userId, request.problemId(), request.language(), source, strategy, key);
+        var body = new SubmissionResponse(result.id(), result.solutionVersion());
         return result.created()
                 ? ResponseEntity.created(URI.create(http.getContextPath() + "/submissions/" + result.id())).body(body)
                 : ResponseEntity.ok(body);
@@ -144,6 +147,23 @@ class SubmissionController {
             }
         }
         throw badInput("Idempotency-Key는 UUID여야 합니다.");
+    }
+
+    private static String strategy(JsonNode value) {
+        if (value == null || value.isNull()) {
+            return "";
+        }
+        if (!value.isString()) {
+            throw badInput("문제 분해 전략을 문자열로 입력하세요.");
+        }
+        String strategy = value.asString();
+        if (strategy.indexOf('\0') >= 0 || !StandardCharsets.UTF_8.newEncoder().canEncode(strategy)) {
+            throw badInput("유효한 UTF-8 문제 분해 전략을 입력하세요.");
+        }
+        if (strategy.getBytes(StandardCharsets.UTF_8).length > MAX_STRATEGY_BYTES) {
+            throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, "문제 분해 전략은 16 KiB까지 저장할 수 있습니다.");
+        }
+        return strategy;
     }
 
     private static ResponseStatusException badInput(String message) {
