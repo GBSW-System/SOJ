@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -24,10 +25,13 @@ class JudgeQueue {
 
     private final NamedParameterJdbcTemplate jdbc;
     private final TransactionTemplate transaction;
+    private final boolean notify;
 
-    JudgeQueue(NamedParameterJdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
+    JudgeQueue(NamedParameterJdbcTemplate jdbc, PlatformTransactionManager transactionManager,
+               @Value("${soj.notifications.enabled:false}") boolean notify) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(transactionManager);
+        this.notify = notify;
     }
 
     Optional<Job> claim(String judge, Set<String> problems, Set<String> languages) {
@@ -101,6 +105,7 @@ class JudgeQueue {
                         .addValue("verdict", result.verdict()).addValue("timeMs", result.timeMs())
                         .addValue("memoryKib", result.memoryKib())).toArray(MapSqlParameterSource[]::new));
             }
+            if (updated == 1 && notify) enqueueNotification(job.id());
         });
     }
 
@@ -126,20 +131,31 @@ class JudgeQueue {
                     WHERE %s FOR UPDATE OF s
                     """.formatted(ELIGIBLE_ATTEMPT), parameters, Long.class).isEmpty();
             if (eligible) {
-                jdbc.update("""
+                jdbc.queryForList("""
                         WITH failed AS (
                             UPDATE judge_attempts a SET status = 'FINISHED', verdict = 'IE',
                                 finished_at = clock_timestamp(), lease_expires_at = NULL
                             WHERE %s
-                            RETURNING submission_id, problem_id, problem_revision_no, attempt_no
+                            RETURNING id, submission_id, problem_id, problem_revision_no, attempt_no
+                        ), retried AS (
+                            INSERT INTO judge_attempts (submission_id, problem_id, problem_revision_no,
+                                                        attempt_no, available_at)
+                            SELECT submission_id, problem_id, problem_revision_no, attempt_no + 1,
+                                clock_timestamp() + attempt_no * INTERVAL '3 seconds'
+                            FROM failed WHERE attempt_no < :maxAttempts
                         )
-                        INSERT INTO judge_attempts (submission_id, problem_id, problem_revision_no, attempt_no, available_at)
-                        SELECT submission_id, problem_id, problem_revision_no, attempt_no + 1,
-                            clock_timestamp() + attempt_no * INTERVAL '3 seconds'
-                        FROM failed WHERE attempt_no < :maxAttempts
-                        """.formatted(ELIGIBLE_ATTEMPT), parameters);
+                        SELECT id FROM failed WHERE attempt_no >= :maxAttempts
+                        """.formatted(ELIGIBLE_ATTEMPT), parameters, Long.class)
+                        .forEach(attemptId -> {
+                            if (notify) enqueueNotification(attemptId);
+                        });
             }
         });
+    }
+
+    private void enqueueNotification(long attemptId) {
+        jdbc.update("INSERT INTO judge_notification_outbox (attempt_id) VALUES (:id) ON CONFLICT DO NOTHING",
+                Map.of("id", attemptId));
     }
 
     record Job(long id, long problemId, int revision, int attemptNo, String language, String source,

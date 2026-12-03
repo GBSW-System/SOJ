@@ -23,6 +23,8 @@ sbe:
     base-url: ${SBE_API_URL:https://127.0.0.1:8080/api/sbe}
 
 soj:
+  notifications:
+    enabled: ${SOJ_NOTIFICATIONS_ENABLED:false}
   dmoj:
     problem-directory: ${SOJ_DMOJ_PROBLEM_DIRECTORY:build/dmoj-problems}
   judge:

@@ -10,8 +10,10 @@ import java.util.zip.DataFormatException;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 
 /** DMOJ v5 uses a big-endian length, followed by zlib-compressed UTF-8 JSON. */
 final class DmojProtocol {
@@ -21,11 +23,14 @@ final class DmojProtocol {
     private final DataInputStream input;
     private final DataOutputStream output;
     private final ObjectMapper mapper;
+    private final ObjectReader packetReader;
 
     DmojProtocol(Socket socket, ObjectMapper mapper) throws IOException {
         this.input = new DataInputStream(socket.getInputStream());
         this.output = new DataOutputStream(socket.getOutputStream());
         this.mapper = mapper;
+        this.packetReader = mapper.reader().with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     JsonNode receive() throws IOException {
@@ -36,7 +41,7 @@ final class DmojProtocol {
         byte[] frame = new byte[length];
         input.readFully(frame);
         try {
-            JsonNode packet = mapper.readTree(inflate(frame));
+            JsonNode packet = packetReader.readTree(inflate(frame));
             if (packet == null || !packet.isObject() || !packet.path("name").isString()) {
                 throw new IOException("Invalid DMOJ packet structure");
             }

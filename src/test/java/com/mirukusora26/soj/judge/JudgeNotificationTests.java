@@ -1,0 +1,107 @@
+package com.mirukusora26.soj.judge;
+
+import com.mirukusora26.sbe.starter.CoreNotificationsClient;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@EnabledIfEnvironmentVariable(named = "SOJ_SOLUTION_TEST_JDBC_URL", matches = ".+")
+class JudgeNotificationTests {
+    private static NamedParameterJdbcTemplate jdbc;
+    private static JudgeQueue queue;
+    private static Flyway flyway;
+
+    @BeforeAll
+    static void migrate() {
+        var name = "notif_test_" + UUID.randomUUID().toString().replace("-", "");
+        var source = new DriverManagerDataSource(System.getenv("SOJ_SOLUTION_TEST_JDBC_URL"),
+                System.getenv("SOJ_SOLUTION_TEST_DB_USER"), System.getenv("SOJ_SOLUTION_TEST_DB_PASSWORD"));
+        flyway = Flyway.configure().dataSource(source).schemas(name).cleanDisabled(false).load();
+        flyway.migrate();
+        source.setSchema(name);
+        jdbc = new NamedParameterJdbcTemplate(source);
+        queue = new JudgeQueue(jdbc, new JdbcTransactionManager(source), true);
+        jdbc.getJdbcTemplate().execute("""
+                INSERT INTO problems (id, code, created_by_user_id) VALUES (15, 'fixture', 21);
+                INSERT INTO problem_revisions (problem_id, revision_no, title, statement, input_description,
+                    output_description, time_limit_ms, memory_limit_kib, created_by_user_id)
+                VALUES (15, 1, 'fixture', 'body', 'in', 'out', 1500, 16384, 21);
+                INSERT INTO problem_revision_languages (problem_id, revision_no, language)
+                VALUES (15, 1, 'PY3');
+                """);
+    }
+
+    @AfterAll
+    static void clean() {
+        if (flyway != null) flyway.clean();
+    }
+
+    @Test
+    void finalResultPersistsOneNotificationAndRetriesWithSameKey() {
+        insertAttempt(100, 1);
+        var job = new JudgeQueue.Job(100, 15, 1, 1, "PY3", "", 1500, 16384, List.of());
+        queue.finish(job, "fixture-worker", "AC", 1, 200, null, List.of());
+        queue.finish(job, "fixture-worker", "AC", 1, 200, null, List.of());
+        assertThat(attempts(100)).containsExactly(0);
+
+        var client = mock(CoreNotificationsClient.class);
+        when(client.isConfigured()).thenReturn(true);
+        when(client.send(21, "submission.graded", "100", "judge-attempt:100")).thenReturn(false, true);
+        var dispatcher = new JudgeNotificationDispatcher(jdbc, client);
+        dispatcher.dispatch();
+        assertThat(attempts(100)).containsExactly(1);
+        jdbc.update("UPDATE judge_notification_outbox SET next_attempt_at=statement_timestamp() WHERE attempt_id=100",
+                Map.of());
+        dispatcher.dispatch();
+        verify(client, org.mockito.Mockito.times(2)).send(21, "submission.graded", "100", "judge-attempt:100");
+        assertThat(attempts(100)).isEmpty();
+    }
+
+    @Test
+    void onlyTerminalInfrastructureFailureIsEnqueued() {
+        insertAttempt(200, 1);
+        queue.retry(200, "fixture-worker");
+        assertThat(attempts(200)).isEmpty();
+        assertThat(jdbc.queryForList("SELECT status FROM judge_attempts WHERE submission_id=200 ORDER BY attempt_no",
+                Map.of(), String.class)).containsExactly("FINISHED", "PENDING");
+
+        insertAttempt(300, 3);
+        queue.retry(300, "fixture-worker");
+        assertThat(attempts(300)).containsExactly(0);
+        // 다른 테스트와는 별개인 실패 알림을 정리한다.
+        jdbc.update("DELETE FROM judge_notification_outbox WHERE attempt_id=300", Map.of());
+    }
+
+    private static void insertAttempt(long id, int attempt) {
+        var p = Map.of("id", id, "attempt", attempt);
+        jdbc.update("""
+                INSERT INTO submissions (id, submitter_user_id, problem_id, problem_revision_no, language)
+                VALUES (:id, 21, 15, 1, 'PY3')
+                """, p);
+        jdbc.update("INSERT INTO submission_sources (submission_id, source_code) VALUES (:id, 'print(1)')", p);
+        jdbc.update("""
+                INSERT INTO judge_attempts (id, submission_id, problem_id, problem_revision_no, attempt_no,
+                    status, judge_id, started_at, lease_expires_at)
+                VALUES (:id, :id, 15, 1, :attempt, 'RUNNING', 'fixture-worker',
+                    statement_timestamp(), statement_timestamp() + interval '45 seconds')
+                """, p);
+    }
+
+    private List<Integer> attempts(long id) {
+        return jdbc.queryForList("SELECT attempts FROM judge_notification_outbox WHERE attempt_id=:id",
+                Map.of("id", id), Integer.class);
+    }
+}
