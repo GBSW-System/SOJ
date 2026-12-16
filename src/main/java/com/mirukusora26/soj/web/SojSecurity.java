@@ -50,6 +50,7 @@ class SojSecurity {
                                 pathPattern(HttpMethod.GET, "/health"),
                                 pathPattern(HttpMethod.GET, "/languages"),
                                 pathPattern(HttpMethod.GET, "/problems"),
+                                pathPattern(HttpMethod.GET, "/problems/recommendations"),
                                 pathPattern(HttpMethod.GET, "/problems/{id}"),
                                 pathPattern(HttpMethod.GET, "/problems/{id}/my-test-cases"),
                                 pathPattern(HttpMethod.GET, "/problems/{id}/my-test-cases/{caseId}"),

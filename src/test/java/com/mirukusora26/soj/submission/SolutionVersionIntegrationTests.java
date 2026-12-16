@@ -64,6 +64,7 @@ class SolutionVersionIntegrationTests {
         setupProblem(20);
         setupProblem(30);
         setupProblem(40);
+        setupProblem(50);
     }
 
     @AfterAll
@@ -157,6 +158,28 @@ class SolutionVersionIntegrationTests {
         var second = versions.claim(OWNER, 40, 1);
         assertThat(second.token()).isNotEqualTo(first.token());
         assertThat(versions.complete(OWNER, 40, 1, second.token(), 0, "다시 작성해 보세요.").score()).isZero();
+    }
+
+    @Test
+    void listingCursorAndFiltersUseOnlyTheLatestAttempt() {
+        var rejudged = create(OWNER, 50, SOURCE, STRATEGY, null);
+        db.sql("""
+                UPDATE judge_attempts SET status = 'FINISHED', verdict = 'IE', finished_at = statement_timestamp()
+                WHERE submission_id = :id
+                """).param("id", rejudged.id()).update();
+        transactions.execute(status -> submissions.rejudge(rejudged.id()));
+        var latest = create(OWNER, 50, SOURCE, STRATEGY, null);
+        create(OTHER, 50, SOURCE, STRATEGY, null);
+
+        var first = submissions.list(OWNER, null, 50L, "PENDING", null, 1);
+        assertThat(first.nextBeforeId()).isEqualTo(latest.id());
+        assertThat(first.items()).extracting(SubmissionService.Summary::id).containsExactly(latest.id());
+        var second = submissions.list(OWNER, first.nextBeforeId(), 50L, "PENDING", null, 1);
+        assertThat(second.nextBeforeId()).isNull();
+        assertThat(second.items()).extracting(SubmissionService.Summary::id).containsExactly(rejudged.id());
+        assertThat(submissions.list(OWNER, null, 50L, null, "IE", 10).items()).isEmpty();
+        assertThat(submissions.list(OWNER, null, 10L, null, null, 10).items())
+                .anySatisfy(summary -> assertThat(summary.latestAttempt()).isNull());
     }
 
     private static void setupProblem(long id) {

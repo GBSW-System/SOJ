@@ -3,6 +3,7 @@ package com.mirukusora26.soj.judge;
 import com.mirukusora26.sbe.starter.CoreNotificationsClient;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -38,9 +39,10 @@ class JudgeNotificationTests {
                 INSERT INTO problems (id, code, created_by_user_id) VALUES (15, 'fixture', 21);
                 INSERT INTO problem_revisions (problem_id, revision_no, title, statement, input_description,
                     output_description, time_limit_ms, memory_limit_kib, created_by_user_id)
-                VALUES (15, 1, 'fixture', 'body', 'in', 'out', 1500, 16384, 21);
+                VALUES (15, 1, 'fixture', 'body', 'in', 'out', 1500, 16384, 21),
+                       (15, 2, 'fixture', 'body', 'in', 'out', 1500, 16384, 21);
                 INSERT INTO problem_revision_languages (problem_id, revision_no, language)
-                VALUES (15, 1, 'PY3');
+                VALUES (15, 1, 'PY3'), (15, 2, 'PY3');
                 """);
     }
 
@@ -85,17 +87,47 @@ class JudgeNotificationTests {
         jdbc.update("DELETE FROM judge_notification_outbox WHERE attempt_id=300", Map.of());
     }
 
+    @Test
+    void claimSkipsFutureAttemptsAndRequiresAnAdvertisedRevisionAndLanguage() {
+        insertAttempt(400, 1, 2);
+        insertAttempt(500, 1, 2);
+        jdbc.update("""
+                UPDATE judge_attempts SET status = 'PENDING', judge_id = NULL, started_at = NULL,
+                    lease_expires_at = NULL, available_at = statement_timestamp() + interval '1 hour'
+                WHERE id = 400
+                """, Map.of());
+        jdbc.update("""
+                UPDATE judge_attempts SET status = 'PENDING', judge_id = NULL, started_at = NULL,
+                    lease_expires_at = NULL, available_at = statement_timestamp() - interval '1 second'
+                WHERE id = 500
+                """, Map.of());
+
+        assertThat(queue.claim("fixture-worker", Set.of("soj15r3"), Set.of("PY3"))).isEmpty();
+        assertThat(queue.claim("fixture-worker", Set.of("soj15r2"), Set.of("CPP17"))).isEmpty();
+        assertThat(queue.claim("fixture-worker", Set.of("soj15r2", "soj15r3"), Set.of("PY3", "CPP17")))
+                .get().satisfies(job -> {
+                    assertThat(job.id()).isEqualTo(500);
+                    assertThat(job.language()).isEqualTo("PY3");
+                });
+        assertThat(jdbc.queryForList("SELECT status FROM judge_attempts WHERE id=400", Map.of(), String.class))
+                .containsExactly("PENDING");
+    }
+
     private static void insertAttempt(long id, int attempt) {
-        var p = Map.of("id", id, "attempt", attempt);
+        insertAttempt(id, attempt, 1);
+    }
+
+    private static void insertAttempt(long id, int attempt, int revision) {
+        var p = Map.of("id", id, "attempt", attempt, "revision", revision);
         jdbc.update("""
                 INSERT INTO submissions (id, submitter_user_id, problem_id, problem_revision_no, language)
-                VALUES (:id, 21, 15, 1, 'PY3')
+                VALUES (:id, 21, 15, :revision, 'PY3')
                 """, p);
         jdbc.update("INSERT INTO submission_sources (submission_id, source_code) VALUES (:id, 'print(1)')", p);
         jdbc.update("""
                 INSERT INTO judge_attempts (id, submission_id, problem_id, problem_revision_no, attempt_no,
                     status, judge_id, started_at, lease_expires_at)
-                VALUES (:id, :id, 15, 1, :attempt, 'RUNNING', 'fixture-worker',
+                VALUES (:id, :id, 15, :revision, :attempt, 'RUNNING', 'fixture-worker',
                     statement_timestamp(), statement_timestamp() + interval '45 seconds')
                 """, p);
     }

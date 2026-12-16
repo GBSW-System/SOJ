@@ -4,7 +4,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.time.OffsetDateTime;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -127,16 +129,28 @@ class SubmissionService {
     }
 
     Page list(long userId, Long beforeId, Long problemId, String status, String verdict, int limit) {
-        var rows = db.sql(SUMMARY + """
-                 WHERE s.submitter_user_id = :owner
-                   AND (CAST(:beforeId AS bigint) IS NULL OR s.id < :beforeId)
-                   AND (CAST(:problem AS bigint) IS NULL OR s.problem_id = :problem)
-                   AND (CAST(:status AS text) IS NULL OR j.status = :status)
-                   AND (CAST(:verdict AS text) IS NULL OR j.verdict = :verdict)
-                 ORDER BY s.id DESC LIMIT :limit
-                """).param("owner", userId).param("beforeId", beforeId, Types.BIGINT)
-                .param("problem", problemId, Types.BIGINT).param("status", status, Types.VARCHAR)
-                .param("verdict", verdict, Types.VARCHAR).param("limit", limit + 1)
+        // 사용 중인 필터만 고정 SQL로 붙이면 재사용된 쿼리 계획도 커서·문제 인덱스를 사용할 수 있다.
+        var sql = new StringBuilder(SUMMARY).append("WHERE s.submitter_user_id = :owner");
+        Map<String, Object> parameters = new HashMap<>();
+        parameters.put("owner", userId);
+        parameters.put("limit", limit + 1);
+        if (beforeId != null) {
+            sql.append(" AND s.id < :beforeId");
+            parameters.put("beforeId", beforeId);
+        }
+        if (problemId != null) {
+            sql.append(" AND s.problem_id = :problem");
+            parameters.put("problem", problemId);
+        }
+        if (status != null) {
+            sql.append(" AND j.status = :status");
+            parameters.put("status", status);
+        }
+        if (verdict != null) {
+            sql.append(" AND j.verdict = :verdict");
+            parameters.put("verdict", verdict);
+        }
+        var rows = db.sql(sql.append(" ORDER BY s.id DESC LIMIT :limit").toString()).params(parameters)
                 .query((rs, row) -> summary(rs)).list();
         if (rows.size() <= limit) {
             return new Page(rows, null);

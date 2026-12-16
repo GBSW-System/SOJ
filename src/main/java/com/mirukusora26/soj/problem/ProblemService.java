@@ -16,6 +16,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -24,6 +25,7 @@ import org.springframework.web.server.ResponseStatusException;
 class ProblemService {
     private static final Pattern PROBLEM_CODE = Pattern.compile("[a-z0-9][a-z0-9_-]{0,63}");
     private static final Pattern LANGUAGE_CODE = Pattern.compile("[A-Z0-9]{1,16}");
+    private static final Pattern TAG = Pattern.compile("[a-z0-9가-힣][a-z0-9가-힣_-]{0,31}");
     private static final int MAX_CASE_BYTES = 1024 * 1024;
     private static final int MAX_CASE_COUNT = 100;
     private static final int MAX_PUBLIC_EXAMPLES = 20;
@@ -49,7 +51,7 @@ class ProblemService {
     ProblemPage listPublished(Long beforeId, int limit) {
         validatePage(beforeId, limit);
         var rows = db.sql("""
-                SELECT p.id, p.code, r.revision_no, r.title, r.time_limit_ms, r.memory_limit_kib,
+                SELECT p.id, p.code, r.revision_no, r.title, r.time_limit_ms, r.memory_limit_kib, r.difficulty, r.tags,
                        ARRAY(SELECT a.language FROM problem_revision_languages a
                              WHERE (a.problem_id, a.revision_no) = (r.problem_id, r.revision_no)
                              ORDER BY a.language) AS language_ids
@@ -60,7 +62,8 @@ class ProblemService {
                 """).param("beforeId", beforeId).param("rowCount", limit + 1)
                 .query((rs, row) -> new ProblemSummary(rs.getLong("id"), rs.getString("code"),
                         rs.getInt("revision_no"), rs.getString("title"), rs.getInt("time_limit_ms"),
-                        rs.getInt("memory_limit_kib"), languageIds(rs))).list();
+                        rs.getInt("memory_limit_kib"), strings(rs, "language_ids"), rs.getInt("difficulty"),
+                        strings(rs, "tags"))).list();
         return new ProblemPage(pageItems(rows, limit), rows.size() > limit ? rows.get(limit - 1).id() : null);
     }
 
@@ -97,12 +100,13 @@ class ProblemService {
         validatePage(beforeRevision, limit);
         var problem = findProblem(id, false);
         var rows = db.sql("""
-                SELECT revision_no, title, created_by_user_id, created_at FROM problem_revisions
+                SELECT revision_no, title, created_by_user_id, created_at, difficulty, tags FROM problem_revisions
                 WHERE problem_id = :id AND (CAST(:beforeRevision AS integer) IS NULL OR revision_no < :beforeRevision)
                 ORDER BY revision_no DESC LIMIT :rowCount
                 """).param("id", id).param("beforeRevision", beforeRevision).param("rowCount", limit + 1)
                 .query((rs, row) -> new RevisionSummary(rs.getInt("revision_no"), rs.getString("title"),
-                        rs.getLong("created_by_user_id"), rs.getObject("created_at", OffsetDateTime.class))).list();
+                        rs.getLong("created_by_user_id"), rs.getObject("created_at", OffsetDateTime.class),
+                        rs.getInt("difficulty"), strings(rs, "tags"))).list();
         return new RevisionPage(id, problem.code(), problem.publishedRevision(), pageItems(rows, limit),
                 rows.size() > limit ? rows.get(limit - 1).revision() : null);
     }
@@ -130,7 +134,7 @@ class ProblemService {
         } catch (DuplicateKeyException duplicate) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 사용 중인 문제 코드입니다.");
         }
-        writeRevision(userId, id, 1, input.revision());
+        writeRevision(userId, id, PreviousRevision.NONE, input.revision());
         return new RevisionUpdated(id, input.code(), 1, null);
     }
 
@@ -138,13 +142,15 @@ class ProblemService {
     public RevisionUpdated append(long userId, long id, RevisionInput input) {
         validateRevision(input);
         var problem = findProblem(id, true);
-        int previous = db.sql("SELECT COALESCE(max(revision_no), 0) FROM problem_revisions WHERE problem_id = :id")
-                .param("id", id).query(Integer.class).single();
-        if (previous == Integer.MAX_VALUE) {
+        var previous = db.sql("""
+                SELECT revision_no, difficulty, tags FROM problem_revisions
+                WHERE problem_id = :id ORDER BY revision_no DESC LIMIT 1
+                """).param("id", id).query((rs, row) -> new PreviousRevision(rs.getInt("revision_no"),
+                        rs.getInt("difficulty"), strings(rs, "tags"))).optional().orElse(PreviousRevision.NONE);
+        if (previous.number() == Integer.MAX_VALUE) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "문제 버전 번호가 한도에 도달했습니다.");
         }
-        int revision = previous + 1;
-        writeRevision(userId, id, revision, input);
+        int revision = writeRevision(userId, id, previous, input);
         return new RevisionUpdated(id, problem.code(), revision, problem.publishedRevision());
     }
 
@@ -206,7 +212,7 @@ class ProblemService {
                         """).param("id", problem.id()).param("revision", revision).query(String.class).list();
         return new ProblemDetail(problem.id(), problem.code(), revision, row.title(), row.statement(),
                 row.inputDescription(), row.outputDescription(), row.timeLimitMs(), row.memoryLimitKib(),
-                row.languages(), examples, hints);
+                row.languages(), examples, hints, row.difficulty(), row.tags());
     }
 
     String strategyFeedbackContext(long problemId, int revision) {
@@ -220,6 +226,7 @@ class ProblemService {
         requirePositiveId(revision);
         return db.sql("""
                 SELECT title, statement, input_description, output_description, time_limit_ms, memory_limit_kib,
+                       difficulty, tags,
                        ARRAY(SELECT a.language FROM problem_revision_languages a
                              WHERE (a.problem_id, a.revision_no) = (r.problem_id, r.revision_no)
                              ORDER BY a.language) AS language_ids
@@ -227,20 +234,26 @@ class ProblemService {
                 """).param("id", problemId).param("revision", revision)
                 .query((rs, n) -> new DetailRow(rs.getString("title"), rs.getString("statement"),
                         rs.getString("input_description"), rs.getString("output_description"),
-                        rs.getInt("time_limit_ms"), rs.getInt("memory_limit_kib"), languageIds(rs))).optional()
+                        rs.getInt("time_limit_ms"), rs.getInt("memory_limit_kib"), strings(rs, "language_ids"),
+                        rs.getInt("difficulty"), strings(rs, "tags"))).optional()
                 .orElseThrow(() -> notFound("문제 버전을 찾을 수 없습니다."));
     }
 
-    private void writeRevision(long userId, long id, int revision, RevisionInput input) {
+    private int writeRevision(long userId, long id, PreviousRevision previous, RevisionInput input) {
+        int revision = previous.number() + 1;
+        // 기존 편집기가 메타데이터를 생략하면 직전 버전의 값을 보존한다. 빈 배열은 태그를 지운다.
+        int difficulty = input.difficulty() == null ? previous.difficulty() : input.difficulty();
+        var tags = input.tags() == null ? previous.tags() : input.tags();
         db.sql("""
                 INSERT INTO problem_revisions (problem_id, revision_no, title, statement, input_description,
-                        output_description, time_limit_ms, memory_limit_kib, created_by_user_id)
+                        output_description, time_limit_ms, memory_limit_kib, created_by_user_id, difficulty, tags)
                 VALUES (:id, :revision, :title, :statement, :inputDescription, :outputDescription, :timeLimit,
-                        :memoryLimit, :userId)
+                        :memoryLimit, :userId, :difficulty, :tags)
                 """).param("id", id).param("revision", revision).param("title", input.title())
                 .param("statement", input.statement()).param("inputDescription", input.inputDescription())
                 .param("outputDescription", input.outputDescription()).param("timeLimit", input.timeLimitMs())
-                .param("memoryLimit", input.memoryLimitKib()).param("userId", userId).update();
+                .param("memoryLimit", input.memoryLimitKib()).param("userId", userId)
+                .param("difficulty", difficulty).param("tags", new SqlArrayValue("text", tags.toArray())).update();
         int added = db.sql("""
                 INSERT INTO problem_revision_languages (problem_id, revision_no, language)
                 SELECT :id, :revision, code FROM languages WHERE code IN (:languages)
@@ -269,6 +282,7 @@ class ProblemService {
             var test = tests.get(position);
             return new Object[] {id, revision, position + 1, test.inputBase64(), test.outputBase64()};
         }).toList());
+        return revision;
     }
 
     private static void validateRevision(RevisionInput input) {
@@ -282,6 +296,20 @@ class ProblemService {
         validateText(input.statement(), 256 * 1024, false, "문제 본문");
         validateText(input.inputDescription(), 64 * 1024, true, "입력 설명");
         validateText(input.outputDescription(), 64 * 1024, true, "출력 설명");
+        if (input.difficulty() != null && (input.difficulty() < 1 || input.difficulty() > 5)) {
+            throw badRequest("난이도는 1~5 사이의 정수로 지정하세요.");
+        }
+        if (input.tags() != null) {
+            if (input.tags().size() > 10) {
+                throw badRequest("태그는 최대 10개까지 등록할 수 있습니다.");
+            }
+            var tags = new HashSet<String>();
+            for (var tag : input.tags()) {
+                if (tag == null || !TAG.matcher(tag).matches() || !tags.add(tag)) {
+                    throw badRequest("태그는 영문 소문자, 숫자, 한글로 시작하고 -, _를 포함해 1~32자로 중복 없이 지정하세요.");
+                }
+            }
+        }
         if (input.timeLimitMs() == null || input.timeLimitMs() < 1 || input.timeLimitMs() > 30_000
                 || input.memoryLimitKib() == null || input.memoryLimitKib() < 1 || input.memoryLimitKib() > 1_048_576) {
             throw badRequest("시간 제한은 1~30000ms, 메모리 제한은 1~1048576KiB로 지정하세요.");
@@ -335,8 +363,8 @@ class ProblemService {
         }
     }
 
-    private static List<String> languageIds(ResultSet rs) throws SQLException {
-        var array = rs.getArray("language_ids");
+    private static List<String> strings(ResultSet rs, String column) throws SQLException {
+        var array = rs.getArray(column);
         try {
             return List.of((String[]) array.getArray());
         } finally {
@@ -369,5 +397,9 @@ class ProblemService {
     }
 
     private record DetailRow(String title, String statement, String inputDescription, String outputDescription,
-            int timeLimitMs, int memoryLimitKib, List<String> languages) {}
+            int timeLimitMs, int memoryLimitKib, List<String> languages, int difficulty, List<String> tags) {}
+
+    private record PreviousRevision(int number, int difficulty, List<String> tags) {
+        static final PreviousRevision NONE = new PreviousRevision(0, 3, List.of());
+    }
 }
