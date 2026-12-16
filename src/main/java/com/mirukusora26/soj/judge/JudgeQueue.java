@@ -9,6 +9,7 @@ import java.util.Set;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.support.SqlArrayValue;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -38,12 +39,13 @@ class JudgeQueue {
         if (problems.isEmpty() || languages.isEmpty()) {
             return Optional.empty();
         }
+        // 선택 시각은 SQL 문 시작 시각으로 고정해야 대기열 인덱스에서 탐색 범위를 제한할 수 있다.
         List<Job> jobs = jdbc.query("""
                 WITH candidate AS (
                     SELECT a.id FROM judge_attempts a JOIN submissions s ON s.id = a.submission_id
-                    WHERE a.status = 'PENDING' AND a.available_at <= clock_timestamp()
-                        AND ('soj' || a.problem_id || 'r' || a.problem_revision_no) IN (:problems)
-                        AND s.language IN (:languages)
+                    WHERE a.status = 'PENDING' AND a.available_at <= statement_timestamp()
+                        AND ('soj' || a.problem_id || 'r' || a.problem_revision_no) = ANY (:problems)
+                        AND s.language = ANY (:languages)
                     ORDER BY a.available_at, a.id
                     LIMIT 1 FOR UPDATE OF a SKIP LOCKED
                 ), claimed AS (
@@ -60,7 +62,8 @@ class JudgeQueue {
                 JOIN submissions s ON s.id = a.submission_id
                 JOIN submission_sources src ON src.submission_id = s.id
                 JOIN problem_revisions r ON r.problem_id = a.problem_id AND r.revision_no = a.problem_revision_no
-                """, Map.of("judge", judge, "problems", problems, "languages", languages, "seconds", LEASE_SECONDS),
+                """, Map.of("judge", judge, "problems", new SqlArrayValue("text", problems.toArray()),
+                        "languages", new SqlArrayValue("varchar", languages.toArray()), "seconds", LEASE_SECONDS),
                 (row, index) -> {
                     java.sql.Array cases = row.getArray("case_numbers");
                     try {
@@ -116,7 +119,7 @@ class JudgeQueue {
     void recoverExpired() {
         jdbc.queryForList("""
                 SELECT id FROM judge_attempts
-                WHERE status = 'RUNNING' AND lease_expires_at <= clock_timestamp()
+                WHERE status = 'RUNNING' AND lease_expires_at <= statement_timestamp()
                 ORDER BY lease_expires_at, id LIMIT 100
                 """, Map.of(), Long.class).forEach(id -> failAndRequeue(id, "", true));
     }

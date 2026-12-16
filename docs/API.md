@@ -66,6 +66,7 @@ ON CONFLICT (service_code) DO NOTHING;
 | `GET /health` | 공개 | `200` · DB 상태와 연결된 워커의 언어 |
 | `GET /languages` | 공개 | `200` · 언어 코드와 표시 이름 배열 |
 | `GET /problems` | 공개 | `200` · 게시된 문제 목록 |
+| `GET /problems/recommendations?limit=10` | 학생 `oj.self` | `200` · [내 미해결 게시 문제 추천](#학생별-문제-추천) |
 | `GET /problems/{id}` | 공개 | `200` · 게시 버전의 본문, 입출력 설명, 예제, 힌트, 허용 언어 |
 | `POST /submissions` | `oj.self` | `201` · 제출 접수, `{id, solutionVersion}` |
 | `GET /submissions` | `oj.self` | `200` · 내 제출 목록 |
@@ -103,6 +104,72 @@ curl -fsS "$SOJ_URL/problems?limit=10"
 curl -fsS "$SOJ_URL/problems?limit=10&beforeId=42"
 ```
 
+## 학생별 문제 추천
+
+학생 계정으로 [발급한 위임 토큰](#인증받기)을 사용합니다. SOJ는 요청마다 Core의 `requireStudent(authorization, "oj.self")`로 학생 계정과 위임 대상을 확인합니다. 학생 여부는 계정 유형을 기준으로 합니다. 사용자 ID를 따로 받지 않습니다.
+
+```bash
+curl -fsS "$SOJ_URL/problems/recommendations?limit=10" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$SELF_TOKEN") | jq
+```
+
+`limit`은 1~50 사이의 정수이며 기본값은 10입니다. 후보가 없으면 `items`는 빈 배열입니다. 다음은 합성 이력으로 학습한 뒤 `limit=1`로 요청했을 때의 예시입니다.
+
+```json
+{
+  "method": "LOGISTIC_REGRESSION",
+  "modelVersion": "first-ac-lr-v1",
+  "items": [
+    {
+      "problemId": 103,
+      "difficulty": 3,
+      "tags": ["dp"],
+      "predictedProbability": 0.7393571130715507,
+      "reason": "첫 시도 정답 확률이 목표 범위에 들어요."
+    }
+  ]
+}
+```
+
+| 필드 | Java 타입 | 의미 |
+|---|---|---|
+| `method` | `String` | 확률이 있는 항목이 하나라도 있으면 `LOGISTIC_REGRESSION`, 나머지는 `DIFFICULTY_TAGS` |
+| `modelVersion` | `String` 또는 `null` | 적용한 모델의 특징·학습 규격 버전. 기본 추천이면 `null` |
+| `items` | `List<Recommendation>` | 추천 순서대로 정렬한 문제 |
+| `problemId`, `difficulty`, `tags` | `long`, `int`, `List<String>` | 문제 ID와 현재 게시된 버전의 난이도·태그 |
+| `predictedProbability` | `Double` 또는 `null` | 첫 제출의 최초 유효 판정이 AC일 추정 확률(0~1). 기본 추천과 이미 제출한 문제에는 `null` |
+| `reason` | `String` | 선택한 난이도, 태그 연습 또는 재도전 안내 |
+
+현재 게시된 문제 중 본인이 한 번이라도 AC를 받은 문제는 제외합니다. 미시도 문제를 먼저 추천한 뒤 남은 자리에 미해결 재도전 문제를 넣습니다. 모델은 첫 시도 정답 확률 **55~75%**를 목표로 하며, 중심인 **65%**에 가까울수록 우선합니다. 동점은 태그 경험이 많은 순서, 문제 ID 오름차순으로 정합니다. 기본 추천은 난이도 2에서 시작해 본인의 평균 난이도, 첫 제출 정답률과 태그별 정답률에 맞춥니다.
+
+`400`은 개수 오류, `401`은 위임 누락·만료 또는 대상 불일치, `403`은 비학생 계정 또는 권한 거부입니다. Core에서 학생 여부를 확인하지 못하면 `502` 또는 `503`으로 요청을 거절합니다. 인증에 성공한 뒤에만 모델 누락·오류 시 기본 추천으로 전환합니다. 응답은 `Cache-Control: no-store`입니다.
+
+### 모델 학습과 검증
+
+1. Core의 마이그레이션 26과 학생 확인을 지원하는 Rust·Java 서버를 먼저 적용합니다. SOJ는 Starter `0.3.0`과 Flyway V8·V9를 사용합니다. 기존 서비스 계정에 `oj.self`가 있으면 별도 추천 권한을 추가할 필요가 없습니다.
+2. SOJ 운영 환경에서 `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`를 SOJ 전용 DB로 설정합니다. 학습 작업은 셸 환경변수를 사용합니다. Gradle이 `.env`를 직접 읽지 않습니다.
+3. SOJ 루트에서 대상 학생 한 명을 지정해 아래 작업을 실행합니다. 공개 학습 API는 없습니다. 운영자는 이력이 쌓이면 같은 명령으로 갱신할 수 있습니다. 모델은 다음 조회부터 반영됩니다.
+
+```bash
+# 42를 대상 학생의 Core 사용자 ID로 바꾸세요.
+SOJ_TRAIN_USER_ID=42 ./gradlew trainRecommendations
+```
+
+SOJ는 학생별로 별도의 L2 로지스틱 회귀 모델을 학습합니다. 문제별 첫 제출에서 채점 시스템 오류(`IE`)를 건너뛰고 처음 확정한 판정만 정답 여부로 사용합니다. 재채점은 기존 학습 정답을 바꾸지 않습니다. 난이도와 태그는 당시 제출한 문제 버전에서 읽습니다. 각 제출 직전까지 채점이 끝난 이력으로 본인 정답률, 태그별 정답률과 경험량을 계산합니다. 동시에 끝난 판정은 제외합니다. 제출 소스, 다른 학생의 이력, 외부 AI는 사용하지 않습니다.
+
+제출 시각 기준 앞 80%로 학습하고 뒤 20%에서 기본 추천과 비교합니다. 경계 시각까지 채점이 끝나지 않은 학습 건은 제외합니다. 학습에 30건 이상, AC와 비AC 각각 5건 이상, 난이도 두 종류 이상, 평가에 8건 이상 필요합니다. 부족하면 저장을 건너뜁니다. 평가 후 전체 유효 이력으로 다시 학습하며 `recommendation_models`에 학생별 최신 계수 한 세트와 버전·기준 시각·표본 수를 저장합니다.
+
+**합성 데이터 검증 결과** · 실사용 학생 이력에 대한 성능은 미검증입니다.
+
+| 평가 지표 | 난이도·태그 기준 | 로지스틱 회귀 |
+|---|---:|---:|
+| 확률의 평균 제곱 오차(Brier) | 0.1463 | 0.1275 |
+| 10개 확률 구간의 가중 평균 보정 오차(ECE) | 0.1328 | 0.0800 |
+| 상위 10건의 관측 정답률과 목표의 차이 | 25%p | 25%p |
+| 별도 합성 학생 20명의 상위 10문제별 생성 확률과 목표의 평균 절대 차이 | 29.13%p | 12.72%p |
+
+앞 세 행은 1,200건 중 학습 959건, 경계에서 채점 중인 1건 제외, 평가 240건을 사용했습니다. 마지막 행은 합성 학생별 500건으로 학습한 후 같은 시점의 후보 100개를 각각 정렬했습니다. 네 지표 모두 작을수록 좋습니다. `./gradlew test --tests '*LogisticModelTests'`로 재현할 수 있습니다.
+
 ## 입문 문제 만들고 게시하기
 
 ### 1. 초안 만들기
@@ -114,6 +181,8 @@ curl -fsS "$SOJ_URL/problems?limit=10&beforeId=42"
   "code": "stamp-coupon",
   "revision": {
     "title": "스탬프 쿠폰",
+    "difficulty": 1,
+    "tags": ["조건문"],
     "statement": "스탬프를 10개 이상 모으면 쿠폰을 받을 수 있습니다. 쿠폰을 받을 수 있는지 출력하세요.",
     "inputDescription": "첫째 줄에 스탬프 수 N이 주어집니다. N은 0 이상 100 이하의 정수입니다.",
     "outputDescription": "쿠폰을 받을 수 있으면 YES, 받을 수 없으면 NO를 출력합니다.",
@@ -140,6 +209,8 @@ curl -fsS "$SOJ_URL/problems?limit=10&beforeId=42"
 | `title`, `statement` | 제목 1~200자와 문제 본문 필수. 본문은 UTF-8 기준 최대 256 KiB |
 | `inputDescription`, `outputDescription` | 문자열 필수. 입력이 없는 문제는 입력 설명에 “입력은 없습니다.”라고 적을 수 있음 |
 | `timeLimitMs`, `memoryLimitKib` | 각각 1~30,000 ms, 1~1,048,576 KiB |
+| `difficulty` | 난이도 1~5 정수. 최초 생략 시 3, 다음 버전부터 생략 시 직전 값 유지 |
+| `tags` | 중복 없는 문자열 최대 10개, 각 1~32자. 소문자 영문·숫자·한글 음절로 시작하고 이후에는 `-`, `_` 허용. 최초 기본값은 `[]`, 다음 버전부터 생략 시 직전 값 유지, `[]`로 초기화 |
 | `languages` | `/languages`에 등록된 코드 1~64개. 중복 없이 입력 |
 | `examples`, `hints` | 각각 최대 20개이며 생략 가능. 예제의 `explanation`도 생략 가능. 힌트 하나는 UTF-8 최대 8 KiB |
 | `testCases` | 1~100개. Base64를 해제한 입력과 정답 각각 최대 1 MiB. 문제 생성·버전 추가의 전체 JSON 본문은 최대 8 MiB |
