@@ -29,11 +29,23 @@ class RecommendationService {
     record Recommendations(Method method, @Schema(types = {"string", "null"}) String modelVersion,
                            List<Recommendation> items) {}
 
-    private record Ranked(boolean attempted, double distance, double familiarity, Recommendation item) {}
-    private static final Comparator<Ranked> BEST = Comparator.comparing(Ranked::attempted)
+    private record Ranked(RecommendationData.Candidate candidate, double distance, double familiarity, Double probability) {
+        Recommendation item() {
+            String reason;
+            if (candidate.attempted()) reason = "아직 해결하지 못한 문제에 다시 도전해 보세요.";
+            else if (probability != null) {
+                reason = probability < 0.55 ? "현재 수준보다 조금 어려운 도전 문제예요."
+                        : probability > 0.75 ? "익힌 내용을 확인하기 좋은 문제예요." : "첫 시도 정답 확률이 목표 범위에 들어요.";
+            } else if (familiarity > 0) reason = "이전에 풀어 본 태그를 연습할 수 있어요.";
+            else reason = "현재 연습 단계에 맞춰 난이도를 골랐어요.";
+            return new Recommendation(candidate.id(), candidate.problem().difficulty(), candidate.problem().tags(), probability, reason);
+        }
+    }
+
+    private static final Comparator<Ranked> BEST = Comparator.comparing((Ranked row) -> row.candidate().attempted())
             .thenComparingDouble(Ranked::distance)
             .thenComparing(Comparator.comparingDouble(Ranked::familiarity).reversed())
-            .thenComparingLong(row -> row.item().problemId());
+            .thenComparingLong(row -> row.candidate().id());
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Recommendations recommend(long user, int limit) {
@@ -51,16 +63,13 @@ class RecommendationService {
             var features = profile.features(candidate.problem());
             Double probability = candidate.attempted() || model == null ? null : model.predict(features);
             double score = probability == null ? features.baseline() : probability;
-            String reason;
-            if (candidate.attempted()) reason = "아직 해결하지 못한 문제에 다시 도전해 보세요.";
-            else if (probability != null) {
-                reason = score < 0.55 ? "현재 수준보다 조금 어려운 도전 문제예요."
-                        : score > 0.75 ? "익힌 내용을 확인하기 좋은 문제예요." : "첫 시도 정답 확률이 목표 범위에 들어요.";
-            } else if (features.familiarity() > 0) reason = "이전에 풀어 본 태그를 연습할 수 있어요.";
-            else reason = "현재 연습 단계에 맞춰 난이도를 골랐어요.";
-            var item = new Recommendation(candidate.id(), features.difficulty(), candidate.problem().tags(), probability, reason);
-            best.add(new Ranked(candidate.attempted(), Math.abs(score - LogisticModel.TARGET), features.familiarity(), item));
-            if (best.size() > limit) best.remove();
+            var ranked = new Ranked(candidate, Math.abs(score - LogisticModel.TARGET), features.familiarity(), probability);
+            if (best.size() < limit) {
+                best.add(ranked);
+            } else if (BEST.compare(ranked, best.element()) < 0) {
+                best.remove();
+                best.add(ranked);
+            }
         });
         var items = best.stream().sorted(BEST).map(Ranked::item).toList();
         boolean predicted = items.stream().anyMatch(item -> item.predictedProbability() != null);

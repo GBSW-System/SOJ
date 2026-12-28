@@ -27,18 +27,32 @@ class JudgeQueue {
     private final NamedParameterJdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final boolean notify;
+    private final ExamJudgeQueue exams;
+    private final java.util.concurrent.atomic.AtomicBoolean preferExam = new java.util.concurrent.atomic.AtomicBoolean(true);
 
     JudgeQueue(NamedParameterJdbcTemplate jdbc, PlatformTransactionManager transactionManager,
                @Value("${soj.notifications.enabled:false}") boolean notify) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(transactionManager);
         this.notify = notify;
+        this.exams = new ExamJudgeQueue(jdbc, transaction, LEASE_SECONDS);
     }
 
     Optional<Job> claim(String judge, Set<String> problems, Set<String> languages) {
         if (problems.isEmpty() || languages.isEmpty()) {
             return Optional.empty();
         }
+        boolean exam = problems.stream().anyMatch(code -> code.startsWith("exam"));
+        if (!exam) return practice(judge, problems, languages);
+        if (problems.stream().noneMatch(code -> code.startsWith("soj"))) return exams.claim(judge, problems, languages);
+        // 양쪽 작업이 밀렸을 때 한 대기열이 다른 대기열을 독점하지 않게 순서를 번갈아 가며 정한다.
+        boolean first = preferExam.get();
+        preferExam.compareAndSet(first, !first);
+        return first ? exams.claim(judge, problems, languages).or(() -> practice(judge, problems, languages))
+                : practice(judge, problems, languages).or(() -> exams.claim(judge, problems, languages));
+    }
+
+    private Optional<Job> practice(String judge, Set<String> problems, Set<String> languages) {
         // 선택 시각은 SQL 문 시작 시각으로 고정해야 대기열 인덱스에서 탐색 범위를 제한할 수 있다.
         List<Job> jobs = jdbc.query("""
                 WITH candidate AS (
@@ -78,7 +92,9 @@ class JudgeQueue {
         return jobs.stream().findFirst();
     }
 
-    boolean renew(long id, String judge) {
+    boolean renew(Job job, String judge) {
+        if (job.exam()) return exams.renew(job.id(), judge);
+        long id = job.id();
         return jdbc.update("""
                 UPDATE judge_attempts SET lease_expires_at = clock_timestamp() + :seconds * INTERVAL '1 second'
                 WHERE id = :id AND status = 'RUNNING' AND judge_id = :judge AND lease_expires_at > clock_timestamp()
@@ -87,6 +103,10 @@ class JudgeQueue {
 
     void finish(Job job, String judge, String verdict, Integer timeMs, Integer memoryKib,
                 String compileLog, Collection<CaseResult> cases) {
+        if (job.exam()) {
+            exams.finish(job.id(), judge, verdict);
+            return;
+        }
         transaction.executeWithoutResult(status -> {
             int updated = jdbc.update("""
                     UPDATE judge_attempts SET status = 'FINISHED', verdict = :verdict,
@@ -112,11 +132,17 @@ class JudgeQueue {
         });
     }
 
+    void retry(Job job, String judge) {
+        if (job.exam()) exams.retry(job.id(), judge, false);
+        else retry(job.id(), judge);
+    }
+
     void retry(long id, String judge) {
         failAndRequeue(id, judge, false);
     }
 
     void recoverExpired() {
+        exams.recoverExpired();
         jdbc.queryForList("""
                 SELECT id FROM judge_attempts
                 WHERE status = 'RUNNING' AND lease_expires_at <= statement_timestamp()
@@ -161,10 +187,23 @@ class JudgeQueue {
                 Map.of("id", attemptId));
     }
 
+    static String problemCode(long problemId, int revision) {
+        return problemCode(problemId, revision, false);
+    }
+
+    static String problemCode(long problemId, int revision, boolean exam) {
+        return (exam ? "exam" : "soj") + problemId + "r" + revision;
+    }
+
     record Job(long id, long problemId, int revision, int attemptNo, String language, String source,
-               int timeLimitMs, int memoryLimitKib, List<Integer> caseNumbers) {
+               int timeLimitMs, int memoryLimitKib, List<Integer> caseNumbers, boolean exam) {
+        Job(long id, long problemId, int revision, int attemptNo, String language, String source,
+            int timeLimitMs, int memoryLimitKib, List<Integer> caseNumbers) {
+            this(id, problemId, revision, attemptNo, language, source, timeLimitMs, memoryLimitKib, caseNumbers, false);
+        }
+
         String code() {
-            return "soj" + problemId + "r" + revision;
+            return problemCode(problemId, revision, exam);
         }
 
         @Override

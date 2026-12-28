@@ -69,9 +69,14 @@ class RecommendationData {
         jdbc.query(connection -> {
             var statement = connection.prepareStatement("""
                     WITH mine AS (
-                        SELECT s.problem_id, bool_or(a.verdict = 'AC') AS solved
-                          FROM submissions s LEFT JOIN judge_attempts a ON a.submission_id = s.id
-                           AND a.status = 'FINISHED' AND a.finished_at < ?
+                        SELECT s.problem_id, bool_or(EXISTS (
+                            SELECT 1 FROM judge_attempts a
+                             WHERE a.submission_id = s.id AND a.status = 'FINISHED'
+                               AND a.verdict = 'AC' AND a.finished_at < ?
+                        )) AS solved
+                          FROM submissions s
+                          JOIN problems published ON published.id = s.problem_id
+                           AND published.published_revision_no IS NOT NULL
                          WHERE s.submitter_user_id = ? AND s.submitted_at < ?
                          GROUP BY s.problem_id
                     )

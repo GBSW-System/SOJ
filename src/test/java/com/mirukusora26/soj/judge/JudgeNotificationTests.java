@@ -88,6 +88,31 @@ class JudgeNotificationTests {
     }
 
     @Test
+    void expiredLeaseRecoveryKeepsTheRetryDelayAndTerminalNotification() {
+        insertAttempt(600, 1);
+        insertAttempt(700, 3);
+        jdbc.update("""
+                UPDATE judge_attempts
+                SET started_at = statement_timestamp() - interval '46 seconds',
+                    lease_expires_at = statement_timestamp() - interval '1 second'
+                WHERE id IN (600, 700)
+                """, Map.of());
+
+        queue.recoverExpired();
+        queue.recoverExpired();
+
+        assertThat(jdbc.queryForObject("""
+                SELECT retry.status = 'PENDING' AND failed.verdict = 'IE'
+                    AND retry.available_at >= failed.finished_at + interval '3 seconds'
+                FROM judge_attempts failed JOIN judge_attempts retry ON retry.submission_id = failed.submission_id
+                WHERE failed.id = 600 AND retry.attempt_no = 2
+                """, Map.of(), Boolean.class)).isTrue();
+        assertThat(attempts(600)).isEmpty();
+        assertThat(attempts(700)).containsExactly(0);
+        jdbc.update("DELETE FROM judge_notification_outbox WHERE attempt_id=700", Map.of());
+    }
+
+    @Test
     void claimSkipsFutureAttemptsAndRequiresAnAdvertisedRevisionAndLanguage() {
         insertAttempt(400, 1, 2);
         insertAttempt(500, 1, 2);
@@ -111,6 +136,14 @@ class JudgeNotificationTests {
                 });
         assertThat(jdbc.queryForList("SELECT status FROM judge_attempts WHERE id=400", Map.of(), String.class))
                 .containsExactly("PENDING");
+    }
+
+    @Test
+    void wakeSignalRequiresTheAdvertisedRevisionAndLanguage() {
+        var work = new JudgeWorkAvailable(15, 2, "PY3");
+        assertThat(work.isSupportedBy(Set.of("soj15r2"), Set.of("PY3"))).isTrue();
+        assertThat(work.isSupportedBy(Set.of("soj15r1"), Set.of("PY3"))).isFalse();
+        assertThat(work.isSupportedBy(Set.of("soj15r2"), Set.of("CPP17"))).isFalse();
     }
 
     private static void insertAttempt(long id, int attempt) {

@@ -1,5 +1,6 @@
 package com.mirukusora26.soj.submission;
 
+import com.mirukusora26.soj.judge.JudgeWorkAvailable;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
@@ -9,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -29,9 +31,11 @@ class SubmissionService {
             """;
 
     private final JdbcClient db;
+    private final ApplicationEventPublisher events;
 
-    SubmissionService(JdbcClient db) {
+    SubmissionService(JdbcClient db, ApplicationEventPublisher events) {
         this.db = db;
+        this.events = events;
     }
 
     record Created(long id, int solutionVersion, boolean created) {}
@@ -47,7 +51,7 @@ class SubmissionService {
     private record SavedSubmission(long id, long problemId, String language, String code, String decompositionStrategy,
                                    int solutionVersion) {}
     private record PublishedRevision(int number, boolean hasCases) {}
-    private record RejudgeTarget(long problemId, int revision, boolean hasSource, boolean hasCases) {}
+    private record RejudgeTarget(long problemId, int revision, String language, boolean hasSource, boolean hasCases) {}
     private record AttemptRow(long id, Attempt attempt, String compileLog) {}
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -100,7 +104,7 @@ class SubmissionService {
                 INSERT INTO submission_sources (submission_id, source_code, decomposition_strategy)
                 VALUES (:id, :code, :strategy)
                 """).param("id", id).param("code", code).param("strategy", decompositionStrategy).update();
-        addAttempt(id, problemId, revision, 1);
+        addAttempt(id, problemId, revision, 1, language);
         int version = db.sql("SELECT version FROM submission_solution_versions WHERE submission_id = :id")
                 .param("id", id).query(Integer.class).single();
         return new Created(id, version, true);
@@ -207,13 +211,14 @@ class SubmissionService {
     public int rejudge(long id) {
         // 워커의 재시도와 동일하게 제출 행을 먼저 잠근다.
         var target = db.sql("""
-                SELECT s.problem_id, s.problem_revision_no,
+                SELECT s.problem_id, s.problem_revision_no, s.language,
                        EXISTS (SELECT 1 FROM submission_sources src WHERE src.submission_id = s.id) AS has_source,
                        EXISTS (SELECT 1 FROM problem_test_cases c WHERE c.problem_id = s.problem_id
                                AND c.revision_no = s.problem_revision_no) AS has_cases
                   FROM submissions s WHERE s.id = :id FOR UPDATE OF s
                 """).param("id", id).query((rs, row) -> new RejudgeTarget(rs.getLong("problem_id"),
-                rs.getInt("problem_revision_no"), rs.getBoolean("has_source"), rs.getBoolean("has_cases")))
+                rs.getInt("problem_revision_no"), rs.getString("language"),
+                rs.getBoolean("has_source"), rs.getBoolean("has_cases")))
                 .optional().orElseThrow(SubmissionService::notFound);
         if (!target.hasSource()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "재채점할 제출 소스가 없습니다.");
@@ -228,16 +233,17 @@ class SubmissionService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 대기 중이거나 채점 중입니다.");
         }
         int next = latest.map(attempt -> Math.addExact(attempt.attemptNo(), 1)).orElse(1);
-        addAttempt(id, target.problemId(), target.revision(), next);
+        addAttempt(id, target.problemId(), target.revision(), next, target.language());
         return next;
     }
 
-    private void addAttempt(long id, long problemId, int revision, int attemptNo) {
+    private void addAttempt(long id, long problemId, int revision, int attemptNo, String language) {
         db.sql("""
                 INSERT INTO judge_attempts (submission_id, problem_id, problem_revision_no, attempt_no)
                 VALUES (:id, :problem, :revision, :attemptNo)
                 """).param("id", id).param("problem", problemId).param("revision", revision)
                 .param("attemptNo", attemptNo).update();
+        events.publishEvent(new JudgeWorkAvailable(problemId, revision, language));
     }
 
     private static Summary summary(ResultSet rs) throws SQLException {

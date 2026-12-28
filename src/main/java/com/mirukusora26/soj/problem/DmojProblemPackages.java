@@ -21,7 +21,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 @Component
-final class DmojProblemPackages implements ApplicationRunner {
+public final class DmojProblemPackages implements ApplicationRunner {
     private static final String MANIFEST = "init.yml";
     private static final String FINGERPRINT = ".soj-sha256";
 
@@ -49,6 +49,27 @@ final class DmojProblemPackages implements ApplicationRunner {
         for (var revision : revisions) {
             ensure(revision.problemId(), revision.revision());
         }
+        for (long id : db.sql("SELECT id FROM exams WHERE scheduled_at IS NOT NULL ORDER BY id")
+                .query(Long.class).list()) {
+            prepareExam(id);
+        }
+    }
+
+    /** 연습 문제와 분리된 고정 채점 자료만 전용 워커 볼륨에 내보낸다. */
+    public void prepareExam(long examId) throws IOException {
+        var cases = new java.util.LinkedHashMap<Long, List<CaseData>>();
+        db.sql("""
+                SELECT p.id, t.case_no, t.input_data, t.expected_output
+                FROM exam_problems p JOIN exam_test_cases t ON t.problem_id=p.id
+                WHERE p.exam_id=:exam ORDER BY p.id,t.case_no
+                """).param("exam", examId).query(rs -> {
+            cases.computeIfAbsent(rs.getLong("id"), key -> new java.util.ArrayList<>())
+                    .add(new CaseData(rs.getInt("case_no"), rs.getBytes("input_data"), rs.getBytes("expected_output")));
+        });
+        if (cases.isEmpty()) throw new IOException("시험 문제가 없거나 채점 자료가 누락되었습니다.");
+        for (var entry : cases.entrySet()) {
+            writePackage(root, "exam", entry.getKey(), 1, entry.getValue());
+        }
     }
 
     void ensure(long problemId, int revision) throws IOException {
@@ -64,12 +85,17 @@ final class DmojProblemPackages implements ApplicationRunner {
     }
 
     static void writePackage(Path root, long problemId, int revision, List<CaseData> cases) throws IOException {
+        writePackage(root, "soj", problemId, revision, cases);
+    }
+
+    private static void writePackage(Path root, String prefix, long problemId, int revision, List<CaseData> cases)
+            throws IOException {
         if (problemId < 1 || revision < 1 || cases.isEmpty()) {
             throw new IllegalArgumentException("채점 데이터에는 유효한 문제 버전과 테스트케이스가 필요합니다.");
         }
 
         Files.createDirectories(root);
-        Path destination = root.resolve("soj" + problemId + "r" + revision);
+        Path destination = root.resolve(prefix + problemId + "r" + revision);
         String manifest = manifest(cases);
         String fingerprint = fingerprint(manifest, cases);
         if (matches(destination, fingerprint)) {

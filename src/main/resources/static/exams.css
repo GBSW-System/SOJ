@@ -1,0 +1,73 @@
+:root {
+  font: 16px/1.55 system-ui, sans-serif;
+  color: #192d3b;
+  background: #f4f6f8;
+  --ink: #163141;
+  --accent: #126655;
+  --soft: #e6f3ee;
+  --line: #d7e0e4;
+  --muted: #536977;
+}
+* {box-sizing: border-box}
+body, h1, h2, h3, p {margin: 0}
+[hidden] {display: none !important}
+header {background: var(--ink); color: white}
+main, .bar {max-width: 1160px; margin: auto; padding: 0 28px}
+main {padding-block: 26px 72px}
+.bar {height: 68px}
+.bar strong {font-size: 1.4em; letter-spacing: .05em; color: #83ead1}
+.bar span {padding-left: 12px; border-left: 1px solid #79909f}
+.bar a {font-size: .9em; color: #fff}
+h1 {font-size: clamp(1.45rem, 3vw, 1.85rem); letter-spacing: -.04em}
+h2 {font-size: 1.23rem}
+h3 {font-size: 1rem; margin-top: .6em}
+p, small {white-space: pre-wrap; color: var(--muted)}
+small {display: block; font-size: .875rem}
+.row {display: flex; gap: 10px; align-items: center; flex-wrap: wrap}
+.push {margin-left: auto}
+.layout {display: grid; grid-template-columns: 265px minmax(0,1fr); gap: 28px; margin-top: 24px}
+.panel {border: 1px solid var(--line); background: white; border-radius: 16px; padding: clamp(18px,3vw,32px); overflow-wrap: anywhere}
+#login {max-width: 485px; margin: 8vh auto 0; box-shadow: 0 12px 40px #182f4008}
+#login form, .panel, form, fieldset, #questions, .cases, .answer {display: grid; gap: 16px; align-content: start}
+.eyebrow {font: 700 .82em ui-monospace, monospace; color: var(--accent); letter-spacing: .13em}
+.check {display: flex; align-items: center}
+#link input {width: 100%}
+#invited {margin-top: 1em}
+#status {text-align: center; color: var(--accent); background: var(--soft); border-radius: 9px; padding: .65em; margin: 0 auto 1em}
+#status:empty, #matches:empty {display: none}
+#status.error {background: #fff0e9; color: #a02c0a}
+.two {display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px}
+fieldset {min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: .4em 0}
+legend {font-weight: 700; color: var(--accent)}
+label {display: grid; gap: 6px; font-size: .92rem; font-weight: 600}
+input, textarea, select, button {font: inherit; border-radius: 8px; border: 1px solid var(--line); padding: .62em .85em; color: inherit; background: white; min-width: 0; max-width: 100%}
+textarea {resize: vertical; min-height: 78px}
+input, textarea, select {font-weight: 400; font-size: 1rem}
+button {cursor: pointer; border-color: transparent; background: var(--accent); color: white; font-weight: 600; font-size: .92rem}
+button:hover {filter: brightness(.93)}
+button:disabled {opacity: .55; cursor: progress}
+button.secondary, button.quiet {border-color: var(--line); background: white; color: var(--ink)}
+button.quiet {background: transparent; color: #993a2b}
+:focus-visible {outline: 3px solid #239b92; outline-offset: 2px}
+#list, #matches, #existing {display: grid; gap: 8px}
+#list {margin-top: 14px}
+#list button, #matches button, #existing button {background: white; color: var(--ink); text-align: left; border: 1px solid var(--line); padding: .95em; overflow-wrap: anywhere}
+#list button.active {background: var(--soft); border-color: var(--accent); color: var(--accent)}
+#list small {font-weight: 400; margin-top: .35em}
+#code {background: #142735; color: #ecfff9; font: 15px/1.65 ui-monospace,monospace; min-height: 290px; tab-size: 4}
+.scroll {overflow-x: auto}
+table {font-variant-numeric: tabular-nums; text-align: left; width: 100%; border-collapse: collapse; white-space: nowrap; font-size: .925em}
+th, td {padding: .62em; border-bottom: 1px solid var(--line)}
+th {background: #f1f6f7; color: var(--muted)}
+dialog {border: 1px solid var(--line); background: white; border-radius: 14px; padding: 26px}
+dialog::backdrop {background: #10243066}
+@media(max-width: 730px) {
+  .layout, .two {grid-template-columns: minmax(0,1fr)}
+  main, .bar {padding-inline: 14px}
+  .bar {font-size: .85em; height: auto; padding-block: 14px}
+  .bar:has(#logout:not([hidden])) span {display:none}
+  .bar button {font-size:.8rem; padding:.45em .6em}
+  #list {max-height: 245px; overflow-y: auto}
+  .panel, form, fieldset {grid-template-columns: minmax(0,1fr)}
+  #login {margin-top: 4vh}
+}

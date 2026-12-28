@@ -70,6 +70,8 @@ jobs:
         run: |
           echo 'allprojects { plugins.withId("java") { configurations.runtimeClasspath.resolutionStrategy.activateDependencyLocking() } }' > "$RUNNER_TEMP/runtime.gradle"
           ./gradlew --no-daemon -I "$RUNNER_TEMP/runtime.gradle" --write-locks dependencies --configuration runtimeClasspath test bootJar
+      - name: Verify private exam lifecycle against the isolated judge fixture
+        run: python3 ci/verify_exams.py
       - name: Verify generated OpenAPI contract and PR compatibility
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}

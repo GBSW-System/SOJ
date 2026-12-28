@@ -5,6 +5,9 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.OffsetDateTime;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -67,7 +70,7 @@ class RecommendationIntegrationTests {
                 UPDATE problems SET published_revision_no=1 WHERE id BETWEEN 99 AND 106;
                 INSERT INTO submissions(id,submitter_user_id,problem_id,problem_revision_no,language,submitted_at)
                     SELECT i, CASE WHEN i=101 THEN 20 ELSE 10 END, i,1,'PY3',
-                        '2025-01-01'::timestamptz + i * interval '1 minute' FROM generate_series(1,101) i;
+                        '2025-01-01 00:00:00+00'::timestamptz + i * interval '1 minute' FROM generate_series(1,101) i;
                 INSERT INTO submission_sources(submission_id,source_code) SELECT id,'private-code' FROM submissions;
                 INSERT INTO judge_attempts(submission_id, problem_id, problem_revision_no, attempt_no, status, verdict,
                         judge_id, started_at, finished_at)
@@ -75,7 +78,7 @@ class RecommendationIntegrationTests {
                         'worker',submitted_at,submitted_at+interval '1 second' FROM submissions;
                 INSERT INTO judge_attempts(submission_id,problem_id,problem_revision_no,attempt_no,status,verdict,
                         judge_id,started_at,finished_at)
-                    VALUES (99,99,1,2,'FINISHED','AC','worker','2025-02-01','2025-02-02');
+                    VALUES (99,99,1,2,'FINISHED','AC','worker','2025-02-01 00:00:00+00','2025-02-02 00:00:00+00');
                 """);
     }
 
@@ -133,12 +136,32 @@ class RecommendationIntegrationTests {
     }
 
     @Test
+    void candidateCutoffCountsOwnNonAcceptedSubmissionsWithoutRemovingTheProblem() {
+        var boundary = OffsetDateTime.parse("2025-02-02T00:00:00Z");
+        Map<Long, Boolean> atBoundary = attemptsByCandidate(10, boundary);
+        assertThat(atBoundary).containsEntry(99L, true).containsEntry(100L, true)
+                .containsEntry(101L, false).doesNotContainKey(107L);
+
+        Map<Long, Boolean> afterAccepted = attemptsByCandidate(10, boundary.plusNanos(1_000));
+        assertThat(afterAccepted).doesNotContainKey(99L).containsEntry(100L, true)
+                .containsEntry(101L, false);
+    }
+
+    private Map<Long, Boolean> attemptsByCandidate(long owner, OffsetDateTime cutoff) {
+        Map<Long, Boolean> attempted = new HashMap<>();
+        data.candidates(owner, cutoff, candidate -> attempted.put(candidate.id(), candidate.attempted()));
+        return attempted;
+    }
+
+    @Test
     void trainsPersistsAndRanksNearTargetThenFallsBackOnUnreadableModel() throws Exception {
         assertThat(RecommendationTrainer.train(data, 10)).isTrue();
         var response = get("student", "", 200);
         assertThat(response.path("method").asString()).isEqualTo("LOGISTIC_REGRESSION");
         assertThat(response.path("modelVersion").asString()).isEqualTo(LogisticModel.VERSION);
         var items = response.path("items");
+        assertThat(get("student", "?limit=2", 200).path("items").valueStream().toList())
+                .containsExactly(items.get(0), items.get(1));
         double last = -1;
         for (int i = 0; i < 6; i++) {
             double p = items.get(i).path("predictedProbability").doubleValue();
