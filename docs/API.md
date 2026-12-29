@@ -4,6 +4,8 @@
 
 브라우저에서는 `/api/soj/workspace?problemId=7`에서 문제 7번을 열 수 있습니다. 문제 번호를 바꿔서 사용할 수 있고, `oj.self` 위임 토큰을 연결하면 문제 분해 전략 작성, 제출 버전 조회, 전략 피드백, 문제별 AI 채팅을 이용할 수 있습니다.
 
+[독립 코딩 시험](#독립-코딩-시험) · [그룹과 초대](#응시-그룹과-초대) · [시험 운영](#시험-생성과-운영) · [학생 응시](#학생-응시와-채점) · [클래스룸 성적 연동](#클래스룸-성적-연동) · [성능과 검증](#시험-검증)
+
 ## 접속 주소
 
 SOJ의 기본 주소는 `http://127.0.0.1:8082/api/soj`입니다. `SOJ/.env`에서 `SERVER_PORT`를 바꿨다면 해당 포트를 사용하세요. 아래 표의 경로는 `/api/soj` 뒤에 붙입니다.
@@ -349,6 +351,119 @@ curl -fsS -X DELETE "$MY_CASES_URL/$CASE_ID" \
 ```
 
 생성·상세 응답은 `id`, `problemId`, `problemRevision`, `input`, `output`, `createdAt`을 포함합니다. 목록의 `items`에는 입력·출력을 제외한 요약이 들어갑니다. 삭제에 성공하면 빈 `204` 응답이 반환됩니다.
+
+## 독립 코딩 시험
+
+`/api/soj/exams.html`에서 교사 또는 학생을 선택하고 **SOJ 대상** 위임 토큰으로 연결합니다. 교사는 응시 그룹을 등록한 뒤 시험을 저장하고 **명단 확정 및 예약 공지**를 선택합니다. 학생은 내 시험에서 공지를 보고 정해진 시간에 입장합니다. 위임이 만료되면 **토큰 교체**로 같은 계정의 새 토큰을 입력하세요. 답안 초안은 탭 메모리에만 남습니다.
+
+| 주체 | 설정과 범위 |
+|---|---|
+| SOJ 서비스 계정 | 코어의 `groups.teach`, `groups.self` 두 범위와 대상 그룹의 서비스 공유가 필요합니다. |
+| 교사 | `school.groups.teach` 및 담당 그룹 공유를 받은 사람이 `groups.teach`로 위임합니다. 본인이 만든 그룹과 시험만 관리합니다. |
+| 학생 | 학생 계정에서 `groups.self`를 위임합니다. 확정 명단과 코어의 현재 유효한 선택 ID를 모두 만족해야 합니다. |
+| 연습 | 기존 `oj.self`, `oj.manage`를 유지합니다. 시험 데이터는 문제 검색·추천·AI 채팅·전략 피드백·연습 제출 이력과 알림에 섞이지 않습니다. |
+
+모든 경로는 `/api/soj` 기준입니다. 요청 헤더는 `Authorization: Bearer <SOJ 위임 토큰>`이며 본문이 있을 때 `Content-Type: application/json`을 사용합니다. ID와 버전은 정수(int64), 시각은 시간대를 포함한 ISO 8601, 배점·분·횟수·제한은 정수(int32)입니다. 구체적인 스키마는 [OpenAPI](../contract/openapi/soj.json)를 참고하세요.
+
+### 응시 그룹과 초대
+
+| 교사 API | 입력 및 반환 |
+|---|---|
+| `GET /teaching/directory/{groups 또는 users}` | 쿼리 `query?:string`, `afterId?:long`. 담당 범위의 `items`와 `nextAfterId`를 반환합니다. 그룹은 `groupId,kind,name`, 개인은 `userId,name`입니다. |
+| `POST /teaching/groups` | 아래 본문으로 등록합니다. `201` 응답은 `id,name,mode,items,inviteOnly,acceptedUserIds`입니다. |
+| `GET /teaching/groups`, `GET /teaching/groups/{id}` | 내 그룹 목록과 그룹별 명단입니다. 명단 응답의 `items`는 초대 가능한 전체 인원, `acceptedUserIds`는 수락자 번호입니다. |
+| `POST /teaching/groups/{id}/invitations` | `{"userId":101,"validMinutes":1440}`으로 개인 초대를 발급합니다. 1~10,080분이며 `201` 응답은 `groupId,userId,expiresAt,token`입니다. |
+
+```json
+{
+  "name": "1학년 실습반",
+  "groupIds": [21, 22],
+  "userIds": [101, 102],
+  "excludeUserIds": [103],
+  "mode": "SNAPSHOT",
+  "inviteOnly": false
+}
+```
+
+그룹 100개와 개인 500명까지 합치고, 제외 대상 500명까지 뺍니다. 중복은 한 명으로 처리합니다. `SNAPSHOT`은 등록 시 명단을 고정하고 `SYNC`는 코어 소속을 다시 읽습니다. **시험별 응시자는 공지 시 확정**합니다. 이후 새로 추가된 사람은 이전 시험을 볼 수 없습니다. 교사가 명단을 확인할 때 생성 직후의 추가 페이지와 이후 재조회하는 모든 페이지에 현재 교사의 위임을 전달합니다. 도중에 공유가 회수되면 부분 명단을 저장하거나 공지하지 않습니다.
+
+`inviteOnly:true`인 그룹은 개인 초대를 수락한 학생만 시험에 포함합니다. `exams.html#invite=<token>` 링크를 본인에게만 전달하세요. 학생은 자신의 위임으로 `POST /exams/invitations/accept`에 `{"token":"…"}`을 보내 `groupId,acceptedAt`을 받습니다. SOJ는 초대 토큰의 해시만 저장합니다. 재발급하면 직전 링크는 무효가 되고 이미 수락한 초대는 재사용할 수 없습니다.
+
+### 시험 생성과 운영
+
+`POST /teaching/exams`에 아래 형식으로 전송합니다. 시간과 그룹 번호는 실제 값으로 바꾸세요. `201` 응답의 `id`가 시험 번호입니다. `exam`은 시험 정보, `problems`는 확정된 문제의 번호·버전과 지문입니다. 비공개 채점 자료는 반환하지 않습니다.
+
+```json
+{
+  "groupId": 1,
+  "title": "자료구조 실습",
+  "notice": "마감 전에 접수 내역을 확인하세요.",
+  "startsAt": "2027-03-10T09:00:00+09:00",
+  "endsAt": "2027-03-10T10:00:00+09:00",
+  "attemptLimit": 3,
+  "languages": ["PY3", "CPP17"],
+  "problems": [{
+    "title": "두 배",
+    "statement": "정수 하나를 읽어 두 배를 출력하세요.",
+    "inputDescription": "정수 하나",
+    "outputDescription": "두 배의 값",
+    "points": 100,
+    "timeLimitMs": 1000,
+    "memoryLimitKib": 65536,
+    "testCases": [{"inputBase64": "MQo=", "outputBase64": "Mgo="}]
+  }]
+}
+```
+
+문제 1~30개, 문제당 1~10,000점, 제출 한도 1~100회, 테스트 1~100개입니다. 입력과 기대 출력은 각각 최대 1 MiB인 바이트를 Base64로 인코딩합니다. 시험 전체 요청은 최대 8 MiB입니다. 제출한 문제 세트와 버전은 재채점할 때도 유지합니다. 변경이 필요하면 새 시험을 만드세요.
+
+| 교사 API | 입력 및 반환 |
+|---|---|
+| `GET /teaching/exams` | 본인 시험의 제목·공지·기간·제한·배점 및 `scheduled,released,closedAt` 상태를 반환합니다. |
+| `POST /teaching/exams/{id}/publish` | 응시자를 확정하고 내 시험 목록에 공지합니다. 시작 시각 전에는 지문을 제공하지 않습니다. |
+| `POST /teaching/exams/{id}/adjustments` | `{"userId":101,"extraMinutes":15,"extraAttempts":1,"reason":"장비 교체"}`로 개인별 마감과 문제당 기회를 늘립니다. 누적 10,080분, 100회까지입니다. |
+| `POST /teaching/exams/{id}/close` | 진행 중 `{"reason":"전원 완료"}`로 조기 종료합니다. 원래 마감 시각은 유지하고 `closedAt`을 설정합니다. |
+| `GET /teaching/exams/{id}/changes` | 공지·조정·마감·재채점·공개 기록과 사유를 최신순으로 조회합니다. |
+| `GET /teaching/exams/{id}/results` | 확정 응시자별 점수·횟수와 제출별 최신 판정을 조회합니다. |
+| `POST /teaching/exams/{id}/submissions/{submissionId}/rejudge` | 공개를 회수하고 동일 버전으로 다시 채점합니다. 접수증을 반환합니다. |
+| `PUT /teaching/exams/{id}/release` | `{"released":true}`로 공개하고 `false`로 회수합니다. 개인별 연장 시간까지 끝나고 모든 판정이 확정돼야 공개할 수 있습니다. |
+
+### 학생 응시와 채점
+
+| API | 입력 및 반환 |
+|---|---|
+| `GET /exams/session?role=student` | `{userId}`로 본인 확인. 교사 화면은 `role=teacher`를 사용합니다. |
+| `GET /exams` | 배정된 시험과 개인별 마감·제출 한도·공지·공개 여부를 반환합니다. |
+| `POST /exams/{id}/enter` | 시작 이상, 개인 마감 미만에 입장합니다. 시험 정보와 문제 지문·배점·제한을 반환합니다. |
+| `POST /exams/{id}/submissions` | 헤더 `Idempotency-Key: <UUID>`와 `{"problemId":1000000000001,"language":"PY3","sourceCode":"…"}`로 접수합니다. UTF-8 최대 64 KiB입니다. 최초 `201`, 동일 키·본문 재전송 `200`, 같은 키의 다른 본문 `409`입니다. |
+| `GET /exams/{id}/submissions` | 본인의 `id,problemId,language,submittedAt` 접수증 목록만 반환합니다. |
+| `GET /exams/{id}/result` | 공개 전 `403`, 공개 후 본인의 총점·배점 및 각 제출의 최종 판정을 반환합니다. |
+
+인증·본문 수신 후 SOJ 데이터베이스가 기록한 접수 시각으로 마감을 검사합니다. 접수와 대기열 등록은 하나의 트랜잭션입니다. 채점이 늦어져도 접수는 유효합니다. 시험 코드 `exam{problemId}r{revision}`와 언어를 지원하는 격리 DMOJ 워커만 가져갑니다. 워커가 없으면 대기하며, 내부 오류 또는 임대 만료는 새 작업 번호로 최대 두 번 재시도합니다. 마지막 오류는 교사가 재채점해야 합니다.
+
+각 제출의 최신 채점 결과만 사용하며 문제별로 정답이 하나 이상이면 그 문제 배점을 한 번 더합니다. 같은 문제를 다시 풀어도 배점이 중복되지 않습니다. 미제출·채점 중·채점기 오류는 `score:null`, 제출했지만 모두 오답이면 `score:0`입니다.
+
+### 클래스룸 성적 연동
+
+* 교사의 SOJ 위임으로 `GET /teaching/exams/{id}/gradebook`을 호출합니다. 응답은 `{examId,teacherId,startsAt,endsAt,totalPoints,revision,published,items:[{userId,score,attempts,adjustedEndsAt}]}`입니다. 시험 소유 교사와 기간, 총점, 전체 배정 명단을 대조합니다.
+* 같은 시험의 같은 `revision`은 한 번만 반영합니다. 접수·채점·재채점·공개 변경과 응시 조건 조정 시 버전이 증가합니다. `published`는 학생에게 결과를 공개한 상태입니다.
+* 학생의 SOJ 위임으로 `GET /exams/{id}/grade`를 호출합니다. `userId,examId,score,published,revision,totalPoints,attempts`를 반환합니다. 비공개 시 점수는 `null`입니다. 학생과 시험, 버전이 일치하고 현재도 공개된 경우에만 저장된 결과를 표시합니다. 조회가 실패하면 이전 결과를 숨깁니다.
+
+### 시험 검증
+
+`./gradlew bootJar` 실행 후 JDK 25, Python 3, `psql` 및 전용 테스트 PostgreSQL을 사용합니다. `SPRING_DATASOURCE_URL`은 `jdbc:postgresql://127.0.0.1:<포트>/soj_test`로만 허용합니다. `SPRING_DATASOURCE_USERNAME`과 `SPRING_DATASOURCE_PASSWORD`도 테스트용으로 지정합니다. `python3 ci/verify_exams.py`는 임의 이름의 스키마를 만들고 검증 후 이 스키마만 정리합니다. 실제 SOJ와 모의 코어·모의 DMOJ를 사용하며 제출 소스를 실행하지 않습니다.
+
+`python3 ci/verify_exams.py --benchmark`는 이력 10만 건과 48명, 동시 요청 최대 24개를 사용합니다. 마감 1.5초 전에 제출을 시작하고 마감 후에 워커를 연결합니다. 표는 로컬 PostgreSQL 18과 JDK 25에서 개선 전후 각 3회 실행한 p50과 p95의 중앙값입니다. 단위는 ms입니다.
+
+| 측정 구간 | 이전 p50 / p95 | 변경 후 p50 / p95 |
+|---|---:|---:|
+| 학생의 시험 13개 목록 | 343.06 / 501.32 | 20.03 / 28.62 |
+| 입장 | 40.17 / 77.63 | 14.24 / 19.23 |
+| 마감 직전 제출 | 33.46 / 62.18 | 24.03 / 46.76 |
+| 본인 결과 조회 | 32.04 / 63.82 | 27.02 / 65.58 |
+| 워커 연결 지연을 포함한 큐 대기 | 1540.48 / 1554.91 | 1573.08 / 1586.11 |
+
+학생별 유효한 선택 ID를 한 번에 확인해 목록 조회 48건의 명단 요청을 1,248회에서 48회로 줄였습니다. 목록 SQL은 양쪽 모두 48회입니다. `EXPLAIN ANALYZE`에서 응시자 전체 스캔이 `ix_exam_candidates_user` 인덱스 스캔으로 바뀌고 실행 시간 중앙값은 6.723ms에서 0.237ms로 줄었습니다. 제출·대기열 등록·성적 버전 변경은 한 SQL로 합쳤습니다. 두 버전 모두 마감 직전 48건씩 전부 접수·채점했고 소유권, 회수, 판정과 점수 검증을 통과했습니다. 본인 조회 p95와 큐 대기는 소폭 증가했습니다. 수치는 로컬 모의 환경에 한정되며 실제 코드 실행 시간은 포함하지 않습니다.
 
 ## 오류 확인하기
 

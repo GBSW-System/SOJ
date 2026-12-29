@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>코딩 시험 · SOJ</title>
+  <link rel="stylesheet" href="exams.css">
+  <script src="exams.js" defer></script>
+</head>
+<body>
+<header><div class="row bar"><strong>SOJ</strong><span>코딩 시험</span><a href="workspace" class="push">연습 작업실</a>
+  <button class="secondary" id="renew" hidden>토큰 교체</button>
+  <button class="secondary" id="logout" hidden>연결 해제</button></div></header>
+<main>
+  <dialog id="renew-dialog">
+    <form id="replace">
+      <label>같은 계정의 새 SOJ 위임 토큰<input id="replacement" required type="password" autocomplete="off"></label>
+      <div class="row"><button>토큰 교체</button><button id="cancel" type="button" class="secondary">취소</button></div>
+    </form>
+  </dialog>
+  <section id="login" class="panel">
+    <div class="eyebrow">SOJ EXAMS</div>
+    <h1>시험실 연결</h1>
+    <p>학생은 배정받은 시험을 보고, 교사는 응시 그룹을 만들어 시험을 운영할 수 있어요.</p>
+    <form id="connect">
+      <label>역할<select id="role"><option value="student">학생 · groups.self</option><option value="teacher">교사 · groups.teach</option></select></label>
+      <label>SOJ 위임 토큰<input id="token" type="password" required autocomplete="off" spellcheck="false" placeholder="sbe_dlg_…"></label>
+      <button>연결하기</button>
+    </form>
+    <small>토큰과 작성 중인 답안은 이 탭을 닫거나 연결을 해제하면 사라져요.</small>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="app" hidden>
+    <div class="row"><h1 id="heading"></h1><button id="refresh" class="push secondary">새로고침</button>
+      <button id="groups" hidden>응시 그룹</button><button id="draft" hidden>시험 만들기</button></div>
+    <section id="invited" class="panel" hidden>
+      <h2>응시 그룹 초대</h2><p>본인에게 발급된 초대인지 확인한 뒤 응시 그룹에 참여하세요.</p>
+      <button id="accept">초대 수락</button>
+    </section>
+    <div class="layout">
+      <aside><h2>시험 목록</h2><div id="list"></div></aside>
+      <div id="detail" class="panel"></div>
+    </div>
+  </div>
+  <template id="groups-form">
+    <form id="group-editor">
+      <h2>응시 그룹 만들기</h2>
+      <div class="two">
+        <label>그룹 이름<input name="name" required maxlength="120"></label>
+        <label>명단 갱신<select name="mode"><option value="SNAPSHOT">현재 명단 유지</option><option value="SYNC">공지할 때까지 동기화</option></select></label>
+      </div>
+      <div class="row">
+        <label class="check"><input name="inviteOnly" type="checkbox"> 초대 수락자만 응시</label>
+      </div>
+      <div class="row">
+        <select id="kind" aria-label="검색 대상"><option value="groups">그룹</option><option value="users">개인</option></select>
+        <input id="query" aria-label="이름 검색" placeholder="이름으로 검색">
+        <button type="button" id="search" class="secondary">검색</button>
+      </div>
+      <div id="matches"></div>
+      <label>포함할 그룹 번호<input name="groupIds" placeholder="여러 번호는 쉼표로 구분" inputmode="text"></label>
+      <div class="two">
+        <label>추가할 개인 번호<input name="userIds"></label>
+        <label>제외할 개인 번호<input name="excludeUserIds"></label>
+      </div>
+      <button>그룹 등록</button>
+    </form>
+    <h3>등록한 그룹</h3><div id="existing"></div><div id="members"></div><div id="link"></div>
+  </template>
+  <template id="draft-form">
+    <form id="exam-editor">
+      <h2>시험 만들기</h2>
+      <label>응시 그룹<select required name="groupId"></select></label>
+      <label>시험 제목<input required name="title" maxlength="160"></label>
+      <label>응시자 공지<textarea name="notice" maxlength="8000"></textarea></label>
+      <div class="two">
+        <label>시작 시각<input required type="datetime-local" name="start"></label>
+        <label>마감 시각<input required type="datetime-local" name="end"></label>
+        <label>문제별 제출 한도<input type="number" required name="limit" min="1" max="100" value="3"></label>
+        <label>허용 언어 코드<input name="languages" required value="PY3" placeholder="PY3, CPP17"></label>
+      </div>
+      <small>기기 현지 시각 기준입니다. 채점기의 지원 언어를 확인하세요. 제출 후 시험 문제와 채점 자료는 고정돼요.</small>
+      <div id="questions"></div>
+      <div class="row"><button class="secondary" type="button" id="add">문제 추가</button><button>시험 저장</button></div>
+    </form>
+  </template>
+  <template id="problem-form">
+    <fieldset>
+      <legend>비공개 문제</legend>
+      <label>문제 제목<input required name="problemTitle" maxlength="160"></label>
+      <label>문제 설명<textarea required name="statement" rows="4"></textarea></label>
+      <div class="two">
+        <label>입력 설명<textarea name="input"></textarea></label>
+        <label>출력 설명<textarea name="output"></textarea></label>
+        <label>배점<input type="number" name="points" required min="1" max="10000" value="100"></label>
+        <label>시간 제한 (ms)<input type="number" name="time" required min="1" max="30000" value="1000"></label>
+        <label>메모리 제한 (KiB)<input type="number" name="memory" required min="1" max="1048576" value="65536"></label>
+      </div>
+      <h3>비공개 채점 자료</h3><div class="cases"></div>
+      <div class="row"><button type="button" class="secondary add-case">테스트 추가</button>
+        <button type="button" class="quiet remove">문제 삭제</button></div>
+    </fieldset>
+  </template>
+  <template id="adjust-form">
+    <form id="adjust">
+      <h3>개별 응시 조건 변경</h3>
+      <label>학생 번호<input name="user" required min="1" type="number"></label>
+      <div class="two">
+        <label>문제당 추가 횟수<input name="attempts" type="number" required min="0" max="100" value="0"></label>
+        <label>추가 시간 (분)<input name="minutes" type="number" required min="0" max="10080" value="0"></label>
+      </div>
+      <label>변경 사유<input name="reason" required maxlength="500"></label><button>변경 기록</button>
+    </form>
+  </template>
+</main>
+</body>
+</html>

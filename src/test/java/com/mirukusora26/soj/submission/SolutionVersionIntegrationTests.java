@@ -3,6 +3,7 @@ package com.mirukusora26.soj.submission;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.mirukusora26.soj.judge.JudgeWorkAvailable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -47,7 +48,7 @@ class SolutionVersionIntegrationTests {
         source.setSchema(SCHEMA);
         db = JdbcClient.create(source);
         transactions = new TransactionTemplate(new JdbcTransactionManager(source));
-        submissions = new SubmissionService(db);
+        submissions = new SubmissionService(db, event -> {});
         versions = new SolutionVersionService(db);
 
         setupProblem(10);
@@ -89,6 +90,30 @@ class SolutionVersionIntegrationTests {
         assertThat(replay).isEqualTo(new SubmissionService.Created(920, 2, false));
         assertStatus(HttpStatus.CONFLICT, () -> create(OWNER, 10, "print(42)", STRATEGY, LEGACY_REQUEST));
         assertThat(create(OWNER, 10, SOURCE, STRATEGY, null).solutionVersion()).isEqualTo(3);
+    }
+
+    @Test
+    void newSubmissionsAndManualRejudgesSignalWorkButReplaysDoNot() {
+        var events = new ArrayList<Object>();
+        var service = new SubmissionService(db, events::add);
+        var requestKey = UUID.randomUUID();
+        long owner = 35;
+        var submitted = transactions.execute(status -> service.create(owner, 50, "PY3", SOURCE, STRATEGY, requestKey));
+        var replay = transactions.execute(status -> service.create(owner, 50, "PY3", SOURCE, STRATEGY, requestKey));
+
+        assertThat(replay).isEqualTo(new SubmissionService.Created(submitted.id(), submitted.solutionVersion(), false));
+        var expected = new JudgeWorkAvailable(50, 1, "PY3");
+        assertThat(events).containsExactly(expected);
+        assertStatus(HttpStatus.CONFLICT, () -> transactions.execute(status -> service.rejudge(submitted.id())));
+        assertThat(events).hasSize(1);
+
+        db.sql("""
+                UPDATE judge_attempts SET status = 'FINISHED', verdict = 'IE', finished_at = clock_timestamp()
+                WHERE submission_id = :id
+                """).param("id", submitted.id()).update();
+        Integer rejudged = transactions.execute(status -> service.rejudge(submitted.id()));
+        assertThat(rejudged).isEqualTo(2);
+        assertThat(events).containsExactly(expected, expected);
     }
 
     @Test

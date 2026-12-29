@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,8 +38,10 @@ import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitializat
 import org.springframework.context.SmartLifecycle;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionalEventListener;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.MissingNode;
 
 @Component
 @DependsOnDatabaseInitialization
@@ -48,13 +49,14 @@ import tools.jackson.databind.ObjectMapper;
 public class DmojBridge implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(DmojBridge.class);
     private static final Pattern WORKER_ID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
-    private static final Pattern PROBLEM_CODE = Pattern.compile("soj[1-9][0-9]{0,18}r[1-9][0-9]{0,9}");
+    private static final Pattern PROBLEM_CODE = Pattern.compile("(?:soj|exam)[1-9][0-9]{0,18}r[1-9][0-9]{0,9}");
     private static final Pattern LANGUAGE = Pattern.compile("[A-Z][A-Z0-9]{0,15}");
     private static final long PING_INTERVAL = TimeUnit.SECONDS.toNanos(10);
     private static final long PONG_TIMEOUT = TimeUnit.SECONDS.toNanos(30);
     private static final long ACK_TIMEOUT = TimeUnit.SECONDS.toNanos(20);
     private static final long CLAIM_INTERVAL = TimeUnit.MILLISECONDS.toNanos(500);
     private static final int MAX_CONNECTIONS = 8;
+    private static final JsonNode WORK_SIGNAL = MissingNode.getInstance();
 
     private final JudgeQueue queue;
     private final ObjectMapper mapper;
@@ -65,6 +67,7 @@ public class DmojBridge implements SmartLifecycle {
     private final SSLContext tls;
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final AtomicReference<Socket> activeWorker = new AtomicReference<>();
+    private final AtomicReference<Session> activeSession = new AtomicReference<>();
 
     private volatile boolean running;
     private volatile Set<String> onlineLanguages = Set.of();
@@ -182,7 +185,13 @@ public class DmojBridge implements SmartLifecycle {
             onlineLanguages = languages;
             log.info("DMOJ worker {} connected, with {} problem revisions and {} executors",
                     workerId, problems.size(), languages.size());
-            new Session(protocol, problems, languages).run();
+            var session = new Session(protocol, problems, languages);
+            activeSession.set(session);
+            try {
+                session.run();
+            } finally {
+                activeSession.compareAndSet(session, null);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (IOException | RuntimeException e) {
@@ -201,6 +210,14 @@ public class DmojBridge implements SmartLifecycle {
 
     public List<String> onlineLanguages() {
         return onlineLanguages.stream().sorted().toList();
+    }
+
+    @TransactionalEventListener
+    void wakeForAvailableWork(JudgeWorkAvailable work) {
+        var session = activeSession.get();
+        if (session != null) {
+            session.signalMatchingWork(work);
+        }
     }
 
     private boolean authenticated(JsonNode hello) {
@@ -245,7 +262,9 @@ public class DmojBridge implements SmartLifecycle {
     private final class Session {
         private final DmojProtocol protocol;
         private final Set<String> languages;
-        private Set<String> problems;
+        private final ArrayBlockingQueue<JsonNode> packets = new ArrayBlockingQueue<>(8);
+        private final AtomicBoolean workSignaled = new AtomicBoolean();
+        private volatile Set<String> problems;
         private JudgeQueue.Job job;
         private DmojResults results;
         private String compileLog;
@@ -257,6 +276,7 @@ public class DmojBridge implements SmartLifecycle {
         private long nextRenew;
         private long ackDeadline;
         private long gradingDeadline;
+        private boolean claimBackoff;
 
         private Session(DmojProtocol protocol, Set<String> problems, Set<String> languages) {
             this.protocol = protocol;
@@ -265,13 +285,13 @@ public class DmojBridge implements SmartLifecycle {
         }
 
         private void run() throws IOException, InterruptedException {
-            var packets = new ArrayBlockingQueue<JsonNode>(8);
             var readerEnded = new AtomicBoolean();
-            Thread reader = Thread.ofVirtual().name("soj-dmoj-reader").start(() -> read(packets, readerEnded));
+            signalWork();
+            Thread reader = Thread.ofVirtual().name("soj-dmoj-reader").start(() -> read(readerEnded));
             try {
                 while (running) {
                     JsonNode packet = packets.poll(250, TimeUnit.MILLISECONDS);
-                    if (packet != null) {
+                    if (packet != null && packet != WORK_SIGNAL) {
                         onPacket(packet);
                     }
                     if (readerEnded.get()) {
@@ -280,13 +300,16 @@ public class DmojBridge implements SmartLifecycle {
                         }
                         continue;
                     }
+                    if (workSignaled.getAndSet(false)) {
+                        requestClaim();
+                    }
                     tick();
                 }
             } finally {
                 reader.interrupt();
                 if (job != null) {
                     try {
-                        queue.retry(job.id(), workerId);
+                        queue.retry(job, workerId);
                     } catch (RuntimeException e) {
                         log.warn("DMOJ attempt {} will be recovered after its lease expires", job.id());
                     }
@@ -294,7 +317,26 @@ public class DmojBridge implements SmartLifecycle {
             }
         }
 
-        private void read(BlockingQueue<JsonNode> packets, AtomicBoolean readerEnded) {
+        private void signalWork() {
+            if (workSignaled.compareAndSet(false, true)) {
+                // A full queue already wakes the session. The flag still records the pending claim.
+                packets.offer(WORK_SIGNAL);
+            }
+        }
+
+        private void signalMatchingWork(JudgeWorkAvailable work) {
+            if (work.isSupportedBy(problems, languages)) {
+                signalWork();
+            }
+        }
+
+        private void requestClaim() {
+            if (!claimBackoff) {
+                nextClaim = System.nanoTime();
+            }
+        }
+
+        private void read(AtomicBoolean readerEnded) {
             try {
                 while (!Thread.currentThread().isInterrupted()) {
                     packets.put(protocol.receive());
@@ -322,7 +364,7 @@ public class DmojBridge implements SmartLifecycle {
                     throw new IOException("DMOJ attempt exceeded its deadline");
                 }
                 if (now - nextRenew >= 0) {
-                    if (!queue.renew(job.id(), workerId)) {
+                    if (!queue.renew(job, workerId)) {
                         throw new IOException("DMOJ attempt lost its lease");
                     }
                     nextRenew = now + PING_INTERVAL;
@@ -331,7 +373,9 @@ public class DmojBridge implements SmartLifecycle {
                 nextClaim = now + CLAIM_INTERVAL;
                 try {
                     job = queue.claim(workerId, problems, languages).orElse(null);
+                    claimBackoff = false;
                 } catch (DataAccessException e) {
+                    claimBackoff = true;
                     nextClaim = now + PING_INTERVAL;
                     log.warn("DMOJ queue claim could not reach PostgreSQL ({})", e.getClass().getSimpleName());
                 }
@@ -343,7 +387,7 @@ public class DmojBridge implements SmartLifecycle {
 
         private void dispatch(long now) throws IOException {
             if (job.caseNumbers().isEmpty()) {
-                queue.retry(job.id(), workerId);
+                queue.retry(job, workerId);
                 job = null;
                 return;
             }
@@ -359,7 +403,7 @@ public class DmojBridge implements SmartLifecycle {
             protocol.send(Map.of("name", "submission-request", "submission-id", job.id(), "problem-id", job.code(),
                     "language", job.language(), "source", job.source(), "time-limit", job.timeLimitMs() / 1000.0,
                     "memory-limit", job.memoryLimitKib(), "short-circuit", false,
-                    "meta", Map.of("pretests-only", false, "in-contest", 0, "attempt-no", job.attemptNo())));
+                    "meta", Map.of("pretests-only", false, "in-contest", job.exam() ? 1 : 0, "attempt-no", job.attemptNo())));
         }
 
         private void onPacket(JsonNode packet) throws IOException {
@@ -369,7 +413,11 @@ public class DmojBridge implements SmartLifecycle {
                 return;
             }
             if (type.equals("supported-problems")) {
-                problems = advertisedProblems(packet.path("problems"));
+                var advertised = advertisedProblems(packet.path("problems"));
+                if (!problems.equals(advertised)) {
+                    problems = advertised;
+                    requestClaim();
+                }
                 return;
             }
             JsonNode id = packet.path("submission-id");
@@ -402,10 +450,13 @@ public class DmojBridge implements SmartLifecycle {
                     job = null;
                 }
                 case "internal-error", "submission-terminated" -> {
-                    queue.retry(job.id(), workerId);
+                    queue.retry(job, workerId);
                     job = null;
                 }
                 default -> throw new IOException("Unexpected DMOJ grading event");
+            }
+            if (job == null) {
+                requestClaim();
             }
         }
 
